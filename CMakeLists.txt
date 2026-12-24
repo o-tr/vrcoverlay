@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(vrcoverlay VERSION 0.3.0 LANGUAGES C CXX)
+project(vrcoverlay VERSION 0.4.0 LANGUAGES C CXX)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/version.txt" CONTENT "${PROJECT_VERSION}\n")
 
 # Use the same version for the Windows file properties and the release ZIP.

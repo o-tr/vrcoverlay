@@ -11,7 +11,7 @@ function baseURL(value) {
   return url.href.replace(/\/+$/, '');
 }
 
-// The browser sees only the readable MP4 URL. No credentials or signed PUT URLs
+// The browser sees only the readable movie URL. No credentials or signed PUT URLs
 // cross the application API. Only a missing object counts as a cache miss.
 export function storage(env = process.env) {
   const accessKeyId = env.S3_NORMAL_ACCESS_KEY;
@@ -31,7 +31,7 @@ export function storage(env = process.env) {
     endpoint, region: 'auto', forcePathStyle: true, maxAttempts: 2,
     credentials: { accessKeyId, secretAccessKey },
   });
-  const object = key => ({ Bucket, Key: movieFormat.cacheNamespace + '/' + key + '.mp4' });
+  const object = key => ({ Bucket, Key: movieFormat.cacheNamespace + '/' + key + movieFormat.extension });
 
   async function find(key, signal) {
     const target = object(key);
@@ -43,7 +43,7 @@ export function storage(env = process.env) {
       throw e;
     }
     const seconds = Number(info.Metadata?.seconds);
-    if (info.ContentType !== 'video/mp4' || !info.ContentLength ||
+    if (info.ContentType !== movieFormat.contentType || !info.ContentLength ||
         !Number.isInteger(seconds) || seconds < 1 || seconds > 86400) {
       throw new Error('Unexpected object at the QR movie key');
     }
@@ -56,7 +56,7 @@ export function storage(env = process.env) {
     const transfer = new Upload({
       client: s3, partSize: 16 * 1024 * 1024, queueSize: 2, leavePartsOnError: false,
       params: {
-        ...object(key), Body: body, ContentLength: bytes, ContentType: 'video/mp4',
+        ...object(key), Body: body, ContentLength: bytes, ContentType: movieFormat.contentType,
         ChecksumAlgorithm: 'SHA256', Metadata: { seconds: String(seconds) }, IfNoneMatch: '*',
       },
     });

@@ -12,7 +12,7 @@ namespace anchor {
 // The entire board is 16:9. All world units below are metres, screen-local
 // coordinates use one board width as the unit. +Y up and -Z forward in OpenVR.
 constexpr int W=1920,H=1080;
-// Encoded movie size.
+// Reference movie grid. The 2 px WebM uses one quarter of each dimension.
 constexpr int frameW=1024,frameH=576;
 struct V2 { double x{},y{}; };
 struct V3 {
@@ -60,6 +60,7 @@ using Stereo=std::array<Camera,2>;
 // Marker positions on the 1920x1080 board. The QR payload tells them apart.
 // 0: VRC3 text, movies up to v5. The 888x496 ones are within 3 board pixels.
 // 1: 17 digits, v6. Leaves room for player controls at the top and bottom.
+// 2: V7 static corners with the clock in the center, same geometry as v6.
 struct Layout {
     double left,top,bottom,size; // marker centers; the right side mirrors the left
     constexpr V2 center(int marker) const {
@@ -69,10 +70,13 @@ struct Layout {
 constexpr int markerModule=8,markerMargin=32,markerTop=56,markerBottom=88,markerSide=25*markerModule;
 constexpr double boardScale=double(W)/frameW;
 static_assert(W*frameH==H*frameW);
-constexpr std::array<Layout,2> layouts{{
+constexpr Layout alignedLayout{
+    (markerMargin+markerSide/2)*boardScale,(markerTop+markerSide/2)*boardScale,
+    (frameH-markerBottom-markerSide/2)*boardScale,markerSide*boardScale};
+constexpr std::array<Layout,3> layouts{{
     {288,288,792,432},
-    {(markerMargin+markerSide/2)*boardScale,(markerTop+markerSide/2)*boardScale,
-     (frameH-markerBottom-markerSide/2)*boardScale,markerSide*boardScale}
+    alignedLayout, // v6
+    alignedLayout  // v7, static corners
 }};
 inline V2 local(double px,double py) {return {(px-W*0.5)/W,(H*0.5-py)/W};}
 inline V2 feature(int marker,int corner,int layout=0) {
@@ -105,13 +109,21 @@ std::string boardChecksum(const std::string& url);
 // for 30% error correction in a 25 module QR.
 constexpr uint64_t markerMagic=41;
 std::string markerText(int corner,int second,const std::string& url);
+enum class MovieLayout { cornerClocks, centerClock };
 class DirectMovie {
     std::vector<uint8_t> background;
+    std::string clockPage;
+    // Changed 2x2 module offsets for each decimal place of the compact v7 clock.
+    std::vector<std::array<std::vector<int>,10>> clockChanges;
     uint32_t checksum;
+    int scale;
 public:
-    explicit DirectMovie(const std::string& url);
+    // Compact mode emits one sample per uniform 4x4 tile for the encoder.
+    explicit DirectMovie(const std::string& url,bool compact=false,MovieLayout layout=MovieLayout::cornerClocks);
     void render(std::vector<uint8_t>& pixels,int second) const;
 };
+enum class WebMSize { full, twoPixel };
+void writeWebM(const std::string& url,int seconds,MovieLayout layout,WebMSize size);
 void directFrame(std::vector<uint8_t>& pixels,const std::string& url,int second);
 Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl={});
 // Stretch the local contrast, for a board dimmed by a player's own overlay.

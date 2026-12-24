@@ -127,10 +127,12 @@ std::vector<uint8_t> legacyFrame(const std::string& url,int second) {
 
 void layoutPositions() {
     const std::string page="https://www.netflix.com/watch/81756595";
-    std::vector<uint8_t> frames[2]={legacyFrame(page,94),{}};
+    std::vector<uint8_t> frames[3]={legacyFrame(page,94),{},{}};
     directFrame(frames[1],page,94);
-    for(int layout=0;layout<2;++layout) {
-        const int w=layout?frameW:legacyW,h=layout?frameH:legacyH;
+    DirectMovie(page,true,MovieLayout::centerClock).render(frames[2],94);
+    for(int layout=0;layout<3;++layout) {
+        const int w=layout==2?frameW/4:layout?frameW:legacyW;
+        const int h=layout==2?frameH/4:layout?frameH:legacyH;
         const double scale=double(W)/w,top=(H-h*scale)/2;
         auto tags=decode(frames[layout].data(),w,h,w);
         require(tags.size()==4,"layout not decoded");
@@ -174,7 +176,37 @@ void movieFrames() {
     }
 }
 
-// Every permitted URL length must leave the center readable next to the clocks.
+// Covered v7 centers must not turn a moving clock into a pause.
+void centerClock() {
+    const std::string page="https://www.netflix.com/watch/81756595";
+    DirectMovie movie(page,false,MovieLayout::centerClock);
+    std::vector<uint8_t> first,next;
+    movie.render(first,94);
+    movie.render(next,95);
+    constexpr int w=frameW,h=frameH;
+    for(int row=0;row<h;++row) {
+        for(int x:{0,w-240})
+            require(std::equal(first.data()+row*w+x,first.data()+row*w+x+240,next.data()+row*w+x),
+                    "Static marker changed");
+        std::fill_n(next.data()+row*w+240,w-480,255);
+    }
+    auto locked=decodeDimmed(next.data(),w,h,w,page);
+    require(locked.size()==4 && locked.front().url==page && locked.front().second==-1,
+            "Covered center should preserve pose without reporting time");
+    auto other=decode(next.data(),w,h,w,"https://www.netflix.com/watch/123");
+    require(other.size()==4 && other.front().url.empty(),"Wrong lock for static markers");
+    PlaybackClock clock;
+    clock.read(93,1000);
+    clock.read(94,2000);
+    clock.read(locked.front().second,4000);
+    require(clock.target(5000).motion==Motion::coast && clock.target(22001).seconds<0,
+            "Static markers must not freeze or indefinitely extend synchronization");
+    movie.render(next,110);
+    auto recovered=decode(next.data(),w,h,w,page);
+    require(recovered.size()==4 && recovered.front().second==110,"Center clock did not recover");
+}
+
+// Every permitted URL length must leave the center readable next to the markers.
 void urlLengths() {
     for(size_t length:{20,26,27,42,43,62,63,84,85,106,107,110}) {
         std::string page="https://example.org/";
@@ -184,6 +216,20 @@ void urlLengths() {
         auto tags=decode(frame.data(),frameW,frameH,frameW);
         require(tags.size()==4 && tags.front().url==page && tags.front().second==86399,
                 "URL length breaks the QR layout");
+        const DirectMovie reference(page,false,MovieLayout::centerClock);
+        const DirectMovie compact(page,true,MovieLayout::centerClock);
+        std::vector<uint8_t> grid;
+        for(int second:{0,9,10,99,100,999,1000,9999,10000,32109,76543,12345,86399}) {
+            reference.render(frame,second);
+            compact.render(grid,second);
+            require(grid.size()==size_t(frameW/4)*(frameH/4),"Unexpected compact dimensions");
+            for(int y=0;y<frameH;y+=4) for(int x=0;x<frameW;x+=4)
+                require(grid[(y/4)*(frameW/4)+x/4]==frame[y*frameW+x],
+                        "Clock digit changes differ from a fresh QR");
+        }
+        tags=decode(frame.data(),frameW,frameH,frameW);
+        require(tags.size()==4 && tags.front().url==page && tags.front().second==86399,
+                "URL length breaks the center clock");
     }
 }
 
@@ -295,6 +341,46 @@ std::vector<uint8_t> render(const Camera& cam,const Pose& pose,const std::vector
     return pixels;
 }
 
+// A 2 px QR module is sampled between texel centers in a video player.
+// Check that filtering preserves the clock and the pose for both eyes.
+void smallMovieTracking() {
+    const std::string page="https://www.netflix.com/watch/81756595";
+    constexpr int w=frameW/4,h=frameH/4;
+    std::vector<uint8_t> grid;
+    DirectMovie(page,true,MovieLayout::centerClock).render(grid,48);
+    std::vector<uint32_t> image(W*H);
+    for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
+        const double u=std::clamp((x+.5)*w/W-.5,0.,double(w-1));
+        const double v=std::clamp((y+.5)*h/H-.5,0.,double(h-1));
+        const int col=std::min(int(u),w-2),row=std::min(int(v),h-2);
+        auto p=grid.data()+row*w+col;
+        double value=std::lerp(std::lerp(double(p[0]),double(p[1]),u-col),
+                               std::lerp(double(p[w]),double(p[w+1]),u-col),v-row);
+        image[y*W+x]=0xff000000u|uint32_t(value+.5)*0x010101u;
+    }
+    Stereo eyes;
+    for(int e=0;e<2;++e) {
+        eyes[e].eye.o.x=e?.0315:-.0315;
+        eyes[e].width=eyes[e].height=1200;
+    }
+    for(double yaw:{0.,.28}) {
+        const Pose pose{{{.05,.03,-1.6},{cos(yaw),0,-sin(yaw)},{0,1,0},{sin(yaw),0,cos(yaw)}},1.6};
+        Observations obs;
+        for(int e=0;e<2;++e) {
+            auto raw=render(eyes[e],pose,image);
+            obs[e]=decodeDimmed(raw.data(),1200,1200,1200);
+            require(obs[e].size()>=2 && obs[e].front().url==page && obs[e].front().second==48,
+                    "Filtered 2 px clock not detected");
+        }
+        auto fit=solve(eyes,obs);
+        require(fit && fit->second==48 && norm(fit->pose.plane.o-pose.plane.o)<.1,
+                "Filtered 2 px board pose");
+        for(auto& tag:obs[0]) {tag.second=-1;tag.url.clear();}
+        fit=solve(eyes,obs);
+        require(fit && fit->url==page && fit->second==48,"Center in one eye must supply the clock");
+    }
+}
+
 void playerOverlay() {
     const std::string page="https://www.netflix.com/watch/81756595";
     std::vector<uint8_t> clean;
@@ -373,7 +459,7 @@ int main(int argc,char** argv) try {
             require(fread(bytes.data(),1,bytes.size(),stdin)==bytes.size(),"Short QR movie");
             auto qr=decode(bytes.data(),w,h,w);
             if(qr.size()!=4) std::cerr<<"second="<<start+i*step<<" markers="<<qr.size()<<std::endl;
-            require(qr.size()==4,"Not all four clocks decoded");
+            require(qr.size()==4,"Not all four markers decoded");
             for(auto& tag:qr) {
                 require(tag.url==url && tag.second==start+i*step,"Wrong URL or timestamp");
                 const auto center=layouts[tag.layout].center(tag.corner);
@@ -388,7 +474,9 @@ int main(int argc,char** argv) try {
     }
     if(argc!=1) return 2;
     centerAndClocks();
+    centerClock();
     layoutPositions();
+    smallMovieTracking();
     playerOverlay();
     movedBoard();
     movieFrames();

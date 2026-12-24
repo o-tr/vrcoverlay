@@ -1,10 +1,19 @@
-// Bump the cache namespace when the encoded MP4 format changes. Old
-// MP4 URLs remain usable, but viewers from before v6 cannot read v6 movies.
-// The native renderer (frameW x frameH) must produce the same size.
+// Each container and QR layout has its own cache. Keep old objects readable.
+// The native --webm-2px path stores the renderer's 256x144 grid directly.
+const cacheNamespace = process.env.QR_MOVIE_FORMAT ?? 'v6';
+const formats = ['v6', 'v7', 'v7-webm', 'v7-webm-2px'];
+if (!formats.includes(cacheNamespace)) throw new Error('QR_MOVIE_FORMAT must be one of ' + formats.join(', '));
+const twoPixel = cacheNamespace === 'v7-webm-2px';
+const webm = cacheNamespace === 'v7-webm' || twoPixel;
 export const movieFormat = Object.freeze({
-  cacheNamespace: 'v6',
-  width: 1024,
-  height: 576,
+  cacheNamespace,
+  centerClock: cacheNamespace !== 'v6',
+  webm,
+  twoPixel,
+  extension: webm ? '.webm' : '.mp4',
+  contentType: webm ? 'video/webm' : 'video/mp4',
+  width: twoPixel ? 256 : 1024,
+  height: twoPixel ? 144 : 576,
   frameRate: 1,
   keyframeSeconds: 30,
 });

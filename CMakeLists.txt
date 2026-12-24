@@ -36,7 +36,7 @@ target_compile_features(ZXing PRIVATE cxx_std_20)
 add_library(qr-core STATIC direct-frame.cpp url-policy.cpp)
 target_compile_features(qr-core PUBLIC cxx_std_20)
 target_link_libraries(qr-core PUBLIC ZXing::ZXing)
-add_executable(anchor-board board-main.cpp)
+add_executable(anchor-board board-main.cpp qr-webm.cpp)
 target_link_libraries(anchor-board PRIVATE qr-core)
 add_custom_target(playback-patterns
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:anchor-board>"

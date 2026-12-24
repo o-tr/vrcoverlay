@@ -57,7 +57,7 @@ button:focus-visible { outline: 3px solid #4ddcb0; outline-offset: 3px }
 button:disabled { opacity: .65; cursor: wait }
 #create { width: 100%; margin-top: 32px; min-height: 53px }
 #error { margin-top: 12px; color: #aa2327; font-size: 14px }
-.display { aspect-ratio: 16/9; border-radius: 13px; background: #102e34; overflow: hidden }
+.display { aspect-ratio: 16/9; border-radius: 13px; background: white; overflow: hidden; box-shadow: 0 0 0 1px var(--edge) }
 video, canvas { display: block; width: 100%; height: 100% }
 .caption { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 14px;
   font-size: 14px; font-weight: 600 }

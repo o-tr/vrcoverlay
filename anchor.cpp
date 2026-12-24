@@ -26,8 +26,11 @@ V2 Camera::project(V3 p) const {
 }
 
 namespace {
-// Both generations carry a corner, the second and the URL checksum.
+// A v7 marker has no observation of time until the center is read.
 std::optional<Tag> parseMarker(const std::string& s) {
+    if(s.size()==13 && s.starts_with("V7:") && s[3]>='A' && s[3]<='D' && s[4]==':' &&
+       s.find_first_not_of("0123456789ABCDEF",5)==s.npos)
+        return Tag{s[3]-'A',-1,{},{},s.substr(5),2};
     if(s.size()==17 && s.find_first_not_of("0123456789")==s.npos) {
         const auto value=std::stoull(s);
         const auto clock=value>>32;
@@ -51,12 +54,19 @@ Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string
     const auto options=ReaderOptions().setFormats(BarcodeFormat::QRCode)
         .setTryHarder(true).setTryInvert(false).setTryDownscale(false).setMaxNumberOfSymbols(12);
     Tags tags;
-    std::vector<std::string> urls;
+    std::vector<std::pair<std::string,int>> centers;
     unsigned seen=0;
     for(const auto& item:ReadBarcodes({lum,width,height,ImageFormat::Lum,stride},options)) {
         if(!item.isValid()) continue;
         auto s=item.text();
-        if(validDirect(s)) { urls.push_back(s); continue; }
+        if(validDirect(s)) { centers.emplace_back(s,-1); continue; }
+        if(s.starts_with("V7:") && s.size()>9 && s[8]==':' &&
+           s.find_first_not_of("0123456789",3)==8 && validDirect(s.substr(9))) {
+            const int second=std::stoi(s.substr(3,5));
+            if(second>=86400) return {};
+            centers.emplace_back(s.substr(9),second);
+            continue;
+        }
         auto tag=parseMarker(s);
         if(!tag) continue;
         if(seen&(1u<<tag->corner)) return {};
@@ -70,17 +80,19 @@ Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string
         tags.push_back(*tag);
     }
     if(tags.empty()) return {};
-    // A matching center or the current lock is required. The four clocks
-    // alone can report marker positions but cannot start a new player.
+    // A matching center or the current lock is required. Never infer a
+    // timestamp from a static marker, even when the page is already known.
     std::string page;
-    for(const auto& url:urls) if(boardChecksum(url)==tags.front().checksum) {
-        if(!page.empty()) return {};
+    int second=tags.front().second;
+    for(const auto& [url,time]:centers) if(boardChecksum(url)==tags.front().checksum) {
+        if(!page.empty() || (time>=0)!=(tags.front().layout==2)) return {};
         page=url;
+        if(time>=0) second=time;
     }
-    if(page.empty() && !urls.empty()) return {};
+    if(page.empty() && !centers.empty()) return {};
     if(page.empty() && !lockedUrl.empty() && boardChecksum(lockedUrl)==tags.front().checksum)
         page=lockedUrl;
-    for(auto& tag:tags) tag.url=page;
+    for(auto& tag:tags) {tag.url=page;tag.second=second;}
     return tags;
 }
 
@@ -139,17 +151,18 @@ Tags decodeDimmed(const uint8_t* lum,int width,int height,int stride,const std::
     const auto r=region.value_or(Region{0,0,width,height});
     const auto* origin=lum+size_t(r.y)*stride+r.x;
     auto tags=decode(origin,r.width,r.height,stride,lockedUrl);
-    if(tags.size()<4 || tags.front().url.empty()) {
+    if(tags.size()<4 || tags.front().url.empty() || tags.front().second<0) {
         const auto boosted=boostContrast(origin,r.width,r.height,stride);
         const auto more=decode(boosted.data(),r.width,r.height,r.width,lockedUrl);
         if(tags.empty()) tags=more;
         else if(!more.empty() && more.front().checksum==tags.front().checksum &&
-                more.front().second==tags.front().second && more.front().layout==tags.front().layout) {
+                (more.front().second==tags.front().second || tags.front().second<0) &&
+                more.front().layout==tags.front().layout) {
             for(const auto& tag:more)
                 if(std::none_of(tags.begin(),tags.end(),[&](const Tag& t){return t.corner==tag.corner;}))
                     tags.push_back(tag);
             const auto page=tags.front().url.empty() ? more.front().url : tags.front().url;
-            for(auto& tag:tags) tag.url=page;
+            for(auto& tag:tags) {tag.url=page;tag.second=more.front().second;}
         }
     }
     for(auto& tag:tags) for(auto& p:tag.pixels) {p.x+=r.x;p.y+=r.y;}
@@ -277,8 +290,8 @@ std::optional<Estimate> solve(const Stereo& cams,const Observations& obs,double 
     int second=-1,layout=0;
     for(int e=0;e<2;++e) for(auto& tag:obs[e]) {
         if(!checksum.empty() && (checksum!=tag.checksum || layout!=tag.layout)) return {};
-        if(second>=0 && second!=tag.second) return {};
-        second=tag.second;
+        if(second>=0 && tag.second>=0 && second!=tag.second) return {};
+        if(tag.second>=0) second=tag.second;
         checksum=tag.checksum;
         layout=tag.layout;
         if(!tag.url.empty()) {
@@ -323,7 +336,7 @@ std::optional<Estimate> solve(const Stereo& cams,const Observations& obs,double 
     p.plane.o=o+(p.plane.o-o)*scale;
     p.width*=scale;
     auto fit=refine(p,cams,obs,stereo,fallbackWidth,count);
-    if(fit) fit->url=url;
+    if(fit) {fit->url=url;fit->second=second;}
     return fit;
 }
 

@@ -4,6 +4,8 @@
 !anchor.h
 !board.cpp
 !board-main.cpp
+!qr-webm.cpp
+!vp8-prob.inc
 !direct-frame.cpp
 !url-policy.cpp
 !url-policy.h

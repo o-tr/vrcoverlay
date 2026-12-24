@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setImmediate as tick } from 'node:timers/promises';
 import { createJobs, movieKey } from '../jobs.mjs';
+import { movieFormat } from '../movie-format.mjs';
 import { clock, duration } from '../shared/format.mjs';
 
 const video = { url: 'https://example.org/watch/123', seconds: 10 };
@@ -98,7 +99,7 @@ test('startup removes interrupted current encodes without touching older or unre
   const { settings, store } = fixture(t);
   const key = movieKey(video.url);
   const keep = ['vrc3-' + key + '.part', 'vrc-v4-' + key + '.part', 'vrc-v5-' + key + '.part', 'vrc-v6-other.part', 'unrelated.mp4'];
-  for (const name of [...keep, 'vrc-v6-' + key + '.part']) {
+  for (const name of [...keep, 'vrc-' + movieFormat.cacheNamespace + '-' + key + '.part']) {
     writeFileSync(join(settings.dataDir, name), 'untouched');
   }
   const jobs = createJobs(settings, store, () => assert.fail('no render'));

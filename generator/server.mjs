@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { checkTools, loadPatterns } from './encode.mjs';
 import { createJobs, RequestError } from './jobs.mjs';
 import { storage } from './storage.mjs';
+import { movieFormat } from './movie-format.mjs';
 
 const base = fileURLToPath(new URL('../', import.meta.url));
 function number(value, fallback, max) {
@@ -55,7 +56,10 @@ export function app(config, store, render) {
     c.header('Referrer-Policy', 'no-referrer');
   });
   api.get('/api/healthz', c => c.json({ ok: true }));
-  api.get('/api/config', c => c.json({ patterns: config.patterns, maxSeconds: config.maxSeconds }));
+  api.get('/api/config', c => c.json({
+    patterns: config.patterns, maxSeconds: config.maxSeconds, centerClock: movieFormat.centerClock, webm: movieFormat.webm,
+    width: movieFormat.width, height: movieFormat.height,
+  }));
 
   api.post('/api/jobs', async (c, next) => {
     const origin = publicOrigin(c, config);

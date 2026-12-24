@@ -9,7 +9,7 @@ FROM debian:bookworm-slim AS native
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY CMakeLists.txt anchor.cpp anchor.h board.cpp board-main.cpp direct-frame.cpp url-policy.cpp url-policy.h url-patterns.txt ./
+COPY CMakeLists.txt anchor.cpp anchor.h board.cpp board-main.cpp direct-frame.cpp qr-webm.cpp vp8-prob.inc url-policy.cpp url-policy.h url-patterns.txt ./
 COPY vendor/openvr.h vendor/zxing-cpp-2.3.0-core.tar.gz vendor/
 COPY tests/anchor-tests.cpp tests/url-policy-tests.cpp tests/
 COPY playback-clock.h ./
@@ -47,5 +47,8 @@ FROM app AS test
 COPY --from=native /out/anchor-tests ./
 COPY generator/test/ generator/test/
 RUN --network=none node --test generator/test/*.test.mjs
+RUN --network=none QR_MOVIE_FORMAT=v7 node --test generator/test/*.test.mjs
+RUN --network=none QR_MOVIE_FORMAT=v7-webm node --test generator/test/*.test.mjs
+RUN --network=none QR_MOVIE_FORMAT=v7-webm-2px node --test generator/test/*.test.mjs
 
 FROM app AS production

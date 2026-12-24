@@ -22,7 +22,7 @@
   </header>
   <main class="wrap">
     <h1>QR動画を作成</h1>
-    <p class="intro">VRChatの動画プレイヤーで使えるMP4を作ります。同じ作品URLなら作成済みの動画を使えます。</p>
+    <p class="intro">VRChatの動画プレイヤーで使える動画を作ります。同じ作品URLなら作成済みの動画を使えます。</p>
     <div class="workspace">
       <form id="form" novalidate autocomplete="off">
         <fieldset id="fields" disabled>
@@ -50,14 +50,15 @@
       </form>
       <section class="screen" aria-label="動画のプレビュー">
         <div class="display">
-          <canvas id="diagram" width="960" height="540" role="img" aria-label="中央に作品URL、四隅に再生位置を表示するQR動画のイメージ"></canvas>
+          <canvas id="diagram" width="1024" height="576" role="img" aria-label="中央に作品URL、四隅に再生位置を表示するQR動画のイメージ"></canvas>
           <video id="preview" muted controls playsinline preload="metadata" aria-label="生成したQR動画" hidden></video>
         </div>
         <div class="caption">
           <span id="status" role="status">仕上がりイメージ</span>
-          <span id="spec">MP4 &nbsp; 960 × 540</span>
+          <span id="spec"></span>
         </div>
         <progress id="progress" max="100" value="0" aria-label="作成の進捗" hidden></progress>
+        <small id="clock-note" hidden>中央のQRで時刻を同期します。視聴には v7 対応アプリが必要です。</small>
       </section>
     </div>
     <section id="result" hidden aria-labelledby="result-title">

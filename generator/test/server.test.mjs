@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { encode } from '../encode.mjs';
+import { movieFormat } from '../movie-format.mjs';
 import { allowed, playbackUrl } from '../shared/format.mjs';
 import { app, settings } from '../server.mjs';
 import { storage } from '../storage.mjs';
@@ -24,6 +25,20 @@ function config(t, origin = '') {
   writeFileSync(file, '# test\nhttps://example.org/watch/{digits}\nhttps://example.org/v?q={slug}\nhttps://media.example.org/one\n');
   return settings({ ANCHOR_BOARD: process.env.ANCHOR_BOARD, URL_PATTERNS: file, DATA_DIR: dir, PUBLIC_ORIGIN: origin });
 }
+
+test('compact renderer reproduces every pixel of the full-size QR frames', t => {
+  const { board, rules } = config(t);
+  for (const value of [url, 'https://example.org/v?q=' + 'a'.repeat(80)]) {
+    const render = mode => execFileSync(board, ['--qr-patterns', rules, '--url', value,
+      ...(movieFormat.centerClock ? ['--center-clock'] : []), mode, '11'], options);
+    const full = render('--gray');
+    const restored = execFileSync('ffmpeg', [
+      '-v', 'error', '-f', 'rawvideo', '-pixel_format', 'gray', '-video_size', '256x144', '-i', 'pipe:0',
+      '-vf', 'scale=1024:576:flags=neighbor', '-f', 'rawvideo', 'pipe:1',
+    ], { ...options, input: render('--gray4') });
+    assert(full.equals(restored));
+  }
+});
 
 async function listen(t, cfg, store, renderer) {
   const {server, stop} = app(cfg, store, renderer);
@@ -230,7 +245,9 @@ test('only permitted patterns and valid integer lengths start a job', async t =>
   assert.equal((await get('/api/healthz', { method: 'HEAD' })).status, 200);
   assert.equal((await get('/api/jobs')).status, 405);
   assert.equal((await get('/')).status, 404);
-  assert.deepEqual(await (await get('/api/config')).json(), { patterns: cfg.patterns, maxSeconds: 14400 });
+  assert.deepEqual(await (await get('/api/config')).json(),
+    { patterns: cfg.patterns, maxSeconds: 14400, centerClock: movieFormat.centerClock, webm: movieFormat.webm,
+      width: movieFormat.width, height: movieFormat.height });
   for (const body of [null, { id: 73, seconds: 4 }, { ...input, id: 73 }, { url: 'other' }, {url: url+'?q', seconds:5},
       {url: 'https://example.org/title/123', seconds:5}, ...[0, -1, 0.5, '30', 14401].map(seconds => ({url, seconds}))]) {
     assert.equal((await post(body)).status, 400, JSON.stringify(body));
@@ -263,19 +280,38 @@ test('a proxy origin controls submissions but cannot change the S3 playback URL'
 test('the shortest allowed movie reports one second of progress', async t => {
   const { board, rules, dataDir } = config(t);
   const progress = [];
-  await encode({ board, rules, url, seconds: 1, output: join(dataDir, 'one.mp4'), maxBytes: 1024 * 1024,
+  await encode({ board, rules, url, seconds: 1, output: join(dataDir, 'one' + movieFormat.extension), maxBytes: 1024 * 1024,
     signal: AbortSignal.timeout(15000), progress: n => progress.push(n) });
   assert.equal(progress.at(-1), 1);
 });
 
-test('real FFmpeg and AWS SDK store a queryless 1 fps QR movie without replacing the legacy object', { timeout: 60000 }, async t => {
+test('native VP8 preserves every luma tile and enforces the output limit', { skip: !movieFormat.webm }, async t => {
+  const { board, rules, dataDir } = config(t);
+  const seconds = 33;
+  const args = { board, rules, url, seconds, signal: AbortSignal.timeout(15000), progress() {} };
+  await assert.rejects(encode({ ...args, output: join(dataDir, 'limited.webm'), maxBytes: 100 }),
+    /WebM exceeds size limit/);
+  const output = join(dataDir, 'exact.webm');
+  await encode({ ...args, output, maxBytes: 1024 * 1024 });
+  const expected = execFileSync(board, ['--qr-patterns', rules, '--url', url, '--center-clock',
+    movieFormat.twoPixel ? '--gray4' : '--gray', String(seconds)], options);
+  // Full-size VP8 uses luma levels 20 and 236. The 2 px path reconstructs 0 and 255.
+  if (!movieFormat.twoPixel) {
+    for (let i = 0; i < expected.length; i++) expected[i] = expected[i] ? 236 : 20;
+  }
+  const actual = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', output,
+    '-vf', 'extractplanes=y', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], options);
+  assert(expected.equals(actual));
+});
+
+test('real encoder and AWS SDK store a queryless 1 fps QR movie without replacing the legacy object', { timeout: 60000 }, async t => {
   const { board, dataDir } = config(t);
   const cfg = settings({ ANCHOR_BOARD: board, DATA_DIR: dataDir });
   const url = 'https://abema.tv/video/episode/90-2062_s1_p730';
   const sharedUrl = url + '?t=94&extra=fixture&ref=share&fbclid=' + 'a'.repeat(128);
   const expectedKey = createHash('sha256').update(url).digest('hex');
   const legacyPath = '/example-movies/v3/' + expectedKey + '.mp4';
-  const path = '/example-movies/v6/' + expectedKey + '.mp4';
+  const path = '/example-movies/' + movieFormat.cacheNamespace + '/' + expectedKey + movieFormat.extension;
   const seconds = 33;
   let movie;
   const requests = [];
@@ -321,7 +357,7 @@ test('real FFmpeg and AWS SDK store a queryless 1 fps QR movie without replacing
   const job = await waitForJob(get, key);
   assert.equal(job.state, 'ready');
   assert.equal(job.movieUrl, host + path);
-  assert.equal(movie.type, 'video/mp4');
+  assert.equal(movie.type, movieFormat.contentType);
   assert.equal(movie.seconds, String(seconds));
   assert.equal(movie.bytes.length, job.bytes);
   assert.equal(movie.condition, '*');
@@ -336,26 +372,28 @@ test('real FFmpeg and AWS SDK store a queryless 1 fps QR movie without replacing
   }
   assert(requests.every(r => r.pathname === path));
   assert.equal(requests.filter(r => r.method === 'PUT').length, 1);
-  const file = join(cfg.dataDir, 'downloaded.mp4');
+  const file = join(cfg.dataDir, 'downloaded' + movieFormat.extension);
   writeFileSync(file, movie.bytes);
   const { streams: [video], frames } = JSON.parse(execFileSync('ffprobe', [
     '-v', 'error', '-select_streams', 'v:0', '-show_frames', '-show_streams',
-    '-show_entries', 'stream=width,height,avg_frame_rate:frame=pts_time,key_frame', '-of', 'json', file,
+    '-show_entries', 'stream=codec_name,width,height,avg_frame_rate:frame=pts_time,key_frame', '-of', 'json', file,
   ], options));
-  assert.equal(video.width, 1024);
-  assert.equal(video.height, 576);
+  assert.equal(video.codec_name, movieFormat.webm ? 'vp8' : 'h264');
+  assert.equal(video.width, movieFormat.twoPixel ? 256 : 1024);
+  assert.equal(video.height, movieFormat.twoPixel ? 144 : 576);
   assert.equal(video.avg_frame_rate, '1/1');
   assert.deepEqual(frames.map(frame => Number(frame.pts_time)), Array.from({ length: seconds }, (_, i) => i));
   assert.deepEqual(frames.flatMap((frame, i) => frame.key_frame ? [i] : []), [0, 30]);
   const raw = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', 'pipe:0', '-an', '-fps_mode', 'passthrough',
     '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], { ...options, input: movie.bytes });
   const decoder = process.env.ANCHOR_TESTS || join(dirname(cfg.board), 'anchor-tests' + (process.platform === 'win32' ? '.exe' : ''));
-  const result = execFileSync(decoder, ['--url-frames', url, '0', '1', String(seconds)], { ...options, input: raw });
+  const dimensions = ['1', String(video.width), String(video.height)];
+  const result = execFileSync(decoder, ['--url-frames', url, '0', '1', String(seconds), ...dimensions], { ...options, input: raw });
   assert.match(String(result), /165 QR verified, t=0\.\.32/);
   for (const second of [0, 1, 15, 29, 30, 31, 32]) {
     const frame = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-ss', String(second), '-i', file, '-an',
       '-frames:v', '1', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], options);
-    const found = execFileSync(decoder, ['--url-frames', url, String(second), '1', '1'], { ...options, input: frame });
+    const found = execFileSync(decoder, ['--url-frames', url, String(second), '1', '1', ...dimensions], { ...options, input: frame });
     assert.match(String(found), /5 QR verified/);
   }
 });

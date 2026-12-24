@@ -8,6 +8,7 @@ import {
   UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand,
 } from '@aws-sdk/client-s3';
 import { storage } from '../storage.mjs';
+import { movieFormat } from '../movie-format.mjs';
 
 const MiB = 1024 * 1024;
 const key = 'a'.repeat(64);
@@ -17,7 +18,7 @@ const config = {
   S3_NORMAL_PUBLIC_BASE_URL: 'https://media.example.org/movies',
   S3_NORMAL_ACCESS_KEY: 'test', S3_NORMAL_SECRET_KEY: 'test',
 };
-const expected = 'https://media.example.org/movies/v6/' + key + '.mp4';
+const expected = 'https://media.example.org/movies/' + movieFormat.cacheNamespace + '/' + key + movieFormat.extension;
 
 test('storage requires explicit storage and playback locations', () => {
   for (const name of ['S3_NORMAL_ENDPOINT', 'S3_NORMAL_BUCKET', 'S3_NORMAL_PUBLIC_BASE_URL']) {
@@ -30,7 +31,7 @@ test('storage requires explicit storage and playback locations', () => {
 function fixture(t, bytes, send) {
   t.mock.method(S3Client.prototype, 'send', async command => {
     assert.equal(command.input.Bucket, 'example-movies');
-    assert.equal(command.input.Key, 'v6/' + key + '.mp4');
+    assert.equal(command.input.Key, movieFormat.cacheNamespace + '/' + key + movieFormat.extension);
     return send(command);
   });
   const dir = mkdtempSync(join(tmpdir(), 'qr-upload-'));
@@ -54,7 +55,7 @@ test('long uploads split into ordered parts, preserving duration and the no-over
     const p = command.input;
     if (command instanceof CreateMultipartUploadCommand) {
       assert.equal(p.Metadata.seconds, '100');
-      assert.equal(p.ContentType, 'video/mp4');
+      assert.equal(p.ContentType, movieFormat.contentType);
       return { UploadId: 'test' };
     }
     if (command instanceof UploadPartCommand) {
@@ -68,7 +69,7 @@ test('long uploads split into ordered parts, preserving duration and the no-over
       return {};
     }
     assert(command instanceof HeadObjectCommand && complete);
-    return { ContentType: 'video/mp4', ContentLength: bytes, Metadata: { seconds: '100' } };
+    return { ContentType: movieFormat.contentType, ContentLength: bytes, Metadata: { seconds: '100' } };
   });
   const result = await sendFile();
   assert.deepEqual(lengths, [16 * MiB, 1024]);
@@ -97,7 +98,7 @@ test('a concurrent upload wins and unexpected objects are not replaced', async t
       throw Object.assign(new Error('precondition'), { $metadata: { httpStatusCode: 412 } });
     }
     assert(command instanceof HeadObjectCommand);
-    return { ContentType: 'video/mp4', ContentLength: 1234, Metadata: valid ? { seconds:'27' } : {} };
+    return { ContentType: movieFormat.contentType, ContentLength: 1234, Metadata: valid ? { seconds:'27' } : {} };
   });
   assert.deepEqual(await sendFile(), { movieUrl: expected, bytes: 1234, seconds: 27, reused: true });
   valid = false;

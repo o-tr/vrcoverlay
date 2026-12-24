@@ -1,4 +1,4 @@
-name: Windows CI
+name: VRCOverlay CI
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       publish_generator:
-        description: Push a versioned QR generator image to GHCR from the default branch
+        description: Push both QR generator images to GHCR from the default branch
         type: boolean
         default: false
 
@@ -82,6 +82,8 @@ jobs:
     name: Test and build QR generator (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      images: ${{ steps.archive.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,49 +92,82 @@ jobs:
         run: |
           docker compose --env-file .env.example config --quiet
           kubectl kustomize deploy/generator > /dev/null
-      - name: Exercise the QR movie pipeline without external playback
+      - name: Build and test API and web images
+        shell: bash
         run: |
+          set -euo pipefail
+          cmake -S . -B build/version
+          version=$(cat build/version/version.txt)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          labels=(
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.revision=$GITHUB_SHA"
+            --label "org.opencontainers.image.version=v$version"
+          )
           docker build --target test -f generator/Dockerfile .
-          docker build --target production -f generator/Dockerfile -t vrcoverlay-generator:ci .
-          docker build --target web -f generator/Dockerfile -t vrcoverlay-generator-web:ci .
+          docker build --target production -f generator/Dockerfile -t vrcoverlay-generator:ci "${labels[@]}" .
+          docker build --target web -f generator/Dockerfile -t vrcoverlay-generator-web:ci "${labels[@]}" .
+          node tests/generator-smoke.mjs
+
+      - name: Save tested images for publishing
+        id: save
+        if: >-
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_generator &&
+           github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+        run: docker save -o images.tar vrcoverlay-generator:ci vrcoverlay-generator-web:ci
+      - name: Transfer tested images
+        id: archive
+        if: steps.save.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: generator-images-${{ github.run_attempt }}
+          path: images.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 3
 
   publish-generator:
-    name: Push the QR generator to GHCR (manual)
+    name: Publish tested API and web images to GHCR
     needs: [build, generator]
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.publish_generator &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      (github.event_name == 'push' && github.ref == format('refs/tags/v{0}', needs.build.outputs.version)) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_generator &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    concurrency: generator-v${{ needs.build.outputs.version }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - name: Test and push a versioned image
+          artifact-ids: ${{ needs.generator.outputs.images }}
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify and publish both images
+        shell: bash
         env:
           VERSION: ${{ needs.build.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-generator:v$VERSION"
-          docker build --target test -f generator/Dockerfile .
-          docker build --target production -f generator/Dockerfile -t "$image" \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=v$VERSION" .
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          web="ghcr.io/${GITHUB_REPOSITORY,,}-generator-web:v$VERSION"
-          docker build --target web -f generator/Dockerfile -t "$web" \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=v$VERSION" .
-          docker push "$image"
-          docker push "$web"
-          docker buildx imagetools inspect "$image"
-          docker buildx imagetools inspect "$web"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          docker load -i images.tar
+          for image in vrcoverlay-generator vrcoverlay-generator-web; do
+            revision=$(docker image inspect "$image:ci" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+            version=$(docker image inspect "$image:ci" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')
+            [[ "$revision" == "$GITHUB_SHA" && "$version" == "v$VERSION" ]]
+          done
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for suffix in generator generator-web; do
+            ref="ghcr.io/${GITHUB_REPOSITORY,,}-$suffix:v$VERSION"
+            docker tag "vrcoverlay-$suffix:ci" "$ref"
+            docker push "$ref"
+            docker buildx imagetools inspect "$ref" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   draft:
     name: Prepare release draft

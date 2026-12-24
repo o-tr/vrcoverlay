@@ -101,6 +101,9 @@ pwsh -NoProfile -File .\tests\nullvr.ps1 -Build build/ci -Hold -SeekOnly
 pwsh -NoProfile -File .\tests\nullvr.ps1 -Build build/ci -Showcase
 ~~~
 
-[Windows CI](https://github.com/o-tr/vrcoverlay/actions/workflows/windows.yml) は Windows 版のビルドと展開テスト、Linux 生成サーバーのテストとイメージビルドを行います。`CMakeLists.txt` のバージョンに対応する `releases/vX.Y.Z.md` が既定ブランチに新しく入ると、その版のリリース下書きを作成します。既存のリリースは上書きせず、自動公開もしません。GHCR へのコンテナ送信は既定ブランチから手動実行で `publish_generator` を選んだ場合に限ります。
+[VRCOverlay CI](https://github.com/o-tr/vrcoverlay/actions/workflows/windows.yml) は Windows 版のビルドと展開テスト、Linux 生成サーバーのテスト、API と Web の両イメージのビルドと起動確認を行います。
+
+- **GHCR** には、`CMakeLists.txt` のバージョンと一致する `vX.Y.Z` タグを push したとき、または既定ブランチで手動実行時に `publish_generator` を選んだときに、テスト済みの両イメージを同じバージョンで送信します。通常のブランチへの push や PR では送信しません。
+- **Windows 版のリリース下書き**は、対応するタグの push、既定ブランチへの `releases/vX.Y.Z.md` の新規追加、または既定ブランチでの手動実行時に `draft` を選んだ場合に作成します。既存のリリースは上書きせず、自動公開もしません。
 
 OpenVR、WebView2、ZXing-C++ の各ライセンスおよび通知を配布 ZIP に同梱しています。

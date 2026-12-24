@@ -1,0 +1,35 @@
+services:
+  generator:
+    build:
+      context: .
+      dockerfile: generator/Dockerfile
+      target: production
+    init: true
+    environment:
+      S3_NORMAL_ENDPOINT: ${S3_NORMAL_ENDPOINT:?Set S3_NORMAL_ENDPOINT}
+      S3_NORMAL_BUCKET: ${S3_NORMAL_BUCKET:?Set S3_NORMAL_BUCKET}
+      S3_NORMAL_PUBLIC_BASE_URL: ${S3_NORMAL_PUBLIC_BASE_URL:?Set S3_NORMAL_PUBLIC_BASE_URL}
+      S3_NORMAL_ACCESS_KEY: ${S3_NORMAL_ACCESS_KEY:-}
+      S3_NORMAL_SECRET_KEY: ${S3_NORMAL_SECRET_KEY:-}
+    volumes:
+      - ./url-patterns.txt:/app/url-patterns.txt:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/healthz').then(r=>process.exit(r.ok ? 0 : 1))"]
+      interval: 20s
+      start_period: 5s
+      timeout: 4s
+      retries: 3
+  web:
+    build:
+      context: .
+      dockerfile: generator/Dockerfile
+      target: web
+    ports:
+      - "127.0.0.1:17864:8080"
+    environment:
+      API_UPSTREAM: generator:3000
+      S3_NORMAL_PUBLIC_BASE_URL: ${S3_NORMAL_PUBLIC_BASE_URL:?Set S3_NORMAL_PUBLIC_BASE_URL}
+    depends_on:
+      generator:
+        condition: service_healthy
+        restart: true

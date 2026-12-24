@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8">
+<script>
+(async () => {
+  const results = {secure: isSecureContext, eme: !!navigator.requestMediaKeySystemAccess};
+  for (const name of ["com.widevine.alpha", "com.microsoft.playready", "com.microsoft.playready.recommendation", "org.w3.clearkey"]) {
+    try {
+      const access = await navigator.requestMediaKeySystemAccess(name, [{
+        initDataTypes: ["cenc"],
+        videoCapabilities: [{contentType:'video/mp4; codecs="avc1.42E01E"'}],
+        sessionTypes: ["temporary"]
+      }]);
+      results[name] = "supported";
+      await access.createMediaKeys();
+      results[name] = "MediaKeys created";
+    } catch (e) {
+      results[name] = (results[name] || "request") + ": " + e.name + " " + e.message;
+    }
+  }
+  window.chrome.webview.postMessage(JSON.stringify(results));
+})();
+</script>

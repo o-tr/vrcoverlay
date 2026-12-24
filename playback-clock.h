@@ -1,0 +1,81 @@
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace anchor {
+
+enum class Motion { sample, running, paused, coast };
+struct PlaybackTarget {
+    double seconds=-1;
+    Motion motion=Motion::sample;
+    uint64_t observationAgeMs{};
+};
+
+// QR n is visible in [n,n+1). Consecutive observations straddling a
+// transition bound the instant when the new second actually began.
+class PlaybackClock {
+    uint64_t observed{},firstSeen{};
+    double edgeMs{};
+    Motion motion=Motion::sample;
+    bool discontinuity=false;
+    int repeats{};
+public:
+    int second=-1;
+
+    void read(int value,uint64_t time) {
+        if(value<0 || (second>=0 && time<=observed)) return;
+        const auto gap=time-observed;
+        const int step=value-second;
+        if(second>=0 && step==0 && gap<=2000) {
+            ++repeats;
+            // A missing frame or minimized window is not a pause signal.
+            if(repeats>=2 && time-firstSeen>=1600) motion=Motion::paused;
+        } else {
+            const bool regular=second>=0 && step>0 && step<=3 && gap<=2000 &&
+                gap>=uint64_t(step-1)*1000 && gap<=uint64_t(step+1)*1000;
+            discontinuity=second<0 || (!regular && step!=0 && gap<=20000 && motion==Motion::running);
+            if(regular) {
+                const double lo=std::max(double(time)-1000, double(observed)+(step-1)*1000);
+                const double hi=std::min(double(time), double(observed)+step*1000);
+                const double middle=(lo+hi)*.5;
+                const double predicted=edgeMs+step*1000;
+                // Prefer recent narrow brackets over the midpoint of a dropped
+                // frame. Reacquire immediately when timing is discontinuous.
+                if(motion==Motion::running && predicted>=lo-100 && predicted<=hi+100) {
+                    const double weight=hi-lo<300 ? .35 : .05;
+                    edgeMs=std::clamp(std::lerp(predicted,middle,weight),lo,hi);
+                } else edgeMs=middle;
+                motion=Motion::running;
+            } else {
+                motion=Motion::sample;
+                edgeMs=double(time);
+            }
+            firstSeen=time;
+            repeats=0;
+        }
+        second=value;
+        observed=time;
+    }
+
+    PlaybackTarget target(uint64_t now) const {
+        if(second<0 || now<observed || now-observed>20000) return {};
+        const auto ageMs=now-observed;
+        if(discontinuity && motion==Motion::sample) {
+            // A delayed first frame can arrive after most of a second has
+            // passed. Wait for a transition or evidence of dwell, allowing
+            // a lone marker a full tick before falling back to a still.
+            const auto elapsed=now-firstSeen,dwell=observed-firstSeen;
+            if(elapsed<600 || (dwell<300 && elapsed<1000)) return {};
+            if(dwell>0 && dwell<1000 && ageMs<=650)
+                return {second+.5+dwell*.0005+ageMs*.001,Motion::sample,ageMs};
+        }
+        if(motion!=Motion::running) return {double(second),motion,ageMs};
+        // Repeated reads of the same number must not restart its fraction.
+        // While a frozen code is still being confirmed, stay inside its bin.
+        const double age=(double(now)-edgeMs)/1000;
+        if(double(observed)-edgeMs>1150) return {double(second),Motion::sample,ageMs};
+        return {second+age,ageMs>600?Motion::coast:Motion::running,ageMs};
+    }
+};
+}

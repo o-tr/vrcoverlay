@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VRCOverlay-Phase0-Test-7391</title>
+<style>html,body {margin:0;background:black;overflow:hidden} video {display:block;width:100vw;height:100vh;object-fit:fill}</style>
+<video muted autoplay loop src="colors.webm"></video>
+<script>
+const events = [];
+for (const type of ["keydown", "keyup"]) {
+  document.addEventListener(type, event => {
+    if (!event.isTrusted || event.repeat || event.code !== event.key) return;
+    events.push(type + ":" + event.key + ":" + event.keyCode);
+    document.title = events.join(",");
+  });
+}
+</script>

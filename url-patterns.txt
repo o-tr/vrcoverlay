@@ -1,0 +1,9 @@
+# Full HTTPS playback URLs only. End a rule with {digits} or {slug},
+# or specify a single exact URL. The host and query are always literal.
+https://www.netflix.com/watch/{digits}
+https://www.primevideo.com/detail/{slug}
+https://www.primevideo.com/-/ja/detail/{slug}
+https://www.amazon.co.jp/gp/video/detail/{slug}
+https://abema.tv/video/episode/{slug}
+https://www.nicovideo.jp/watch/sm{digits}
+https://www.nicovideo.jp/watch/so{digits}

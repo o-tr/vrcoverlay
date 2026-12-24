@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VRCOverlay transport test</title>
+<style>body{margin:0;background:#111;color:white}video{display:block;width:100vw;height:100vh}</style>
+<video autoplay controls playsinline src="media-controls.mp4"></video>
+<script>
+const v=document.querySelector("video");
+navigator.mediaSession.metadata = new MediaMetadata({title:"VRCOverlay transport sample"});
+for(const [name,fn] of Object.entries({
+  play:()=>v.play(),pause:()=>v.pause(),seekto:e=>v.currentTime=e.seekTime,
+  seekbackward:e=>v.currentTime=Math.max(0,v.currentTime-(e.seekOffset || 10)),
+  seekforward:e=>v.currentTime=Math.min(v.duration,v.currentTime+(e.seekOffset || 10))
+}))navigator.mediaSession.setActionHandler(name,fn);
+function update(){
+  if(!Number.isFinite(v.duration))return;
+  navigator.mediaSession.playbackState=v.paused?"paused":"playing";
+  navigator.mediaSession.setPositionState({duration:v.duration,playbackRate:1,position:v.currentTime});
+}
+for (const name of ["play","pause","playing","timeupdate","seeked"]) v.addEventListener(name,update);
+</script>

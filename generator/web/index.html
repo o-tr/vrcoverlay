@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QR動画を作成 | VRCOverlay</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap brand">
+      <img src="/mark.svg" width="37" height="37" alt="">
+      <strong>VRCOverlay</strong>
+      <span class="product">QR動画ジェネレーター</span>
+      <span id="local" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
+        ローカル
+      </span>
+    </div>
+  </header>
+  <main class="wrap">
+    <h1>QR動画を作成</h1>
+    <p class="intro">VRChatの動画プレイヤーで使えるMP4を作ります。同じ作品URLなら作成済みの動画を使えます。</p>
+    <div class="workspace">
+      <form id="form" novalidate autocomplete="off">
+        <fieldset id="fields" disabled>
+          <label for="source">作品ページのURL</label>
+          <div class="input">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14l4-4m-5 1L6.5 13.5a3.54 3.54 0 0 0 5 5L14 16m-4-8 2.5-2.5a3.54 3.54 0 0 1 5 5L15 13" transform="translate(-3 -3) scale(1.25)"/></svg>
+            <input type="url" id="source" placeholder="https://www.netflix.com/watch/81756595" required
+               inputmode="url" autocapitalize="off" spellcheck="false" aria-describedby="patterns tracker-hint">
+          </div>
+          <small id="patterns">許可するURLを確認中…</small>
+          <small id="tracker-hint">Netflix・ニコニコ動画・ABEMA はクエリをすべて、ほかのサイトは既知のトラッカーだけを取り除きます。</small>
+          <label for="length">本編の長さ<span>作成済みなら省略可</span></label>
+          <div class="input">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+            <input id="length" type="text" placeholder="02:24:39" maxlength="8" spellcheck="false" aria-describedby="time-hint">
+          </div>
+          <small id="time-hint">時:分:秒 または秒数</small>
+          <button id="create" type="submit">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h2v2h-2zM21 14v3m-6 4h3m3 0h.01"/></svg>
+            <span id="create-label">QR動画を作成</span>
+          </button>
+        </fieldset>
+        <noscript>この画面ではJavaScriptを有効にしてください。</noscript>
+        <p id="error" role="alert" hidden></p>
+      </form>
+      <section class="screen" aria-label="動画のプレビュー">
+        <div class="display">
+          <canvas id="diagram" width="960" height="540" role="img" aria-label="中央に作品URL、四隅に再生位置を表示するQR動画のイメージ"></canvas>
+          <video id="preview" muted controls playsinline preload="metadata" aria-label="生成したQR動画" hidden></video>
+        </div>
+        <div class="caption">
+          <span id="status" role="status">仕上がりイメージ</span>
+          <span id="spec">MP4 &nbsp; 960 × 540</span>
+        </div>
+        <progress id="progress" max="100" value="0" aria-label="作成の進捗" hidden></progress>
+      </section>
+    </div>
+    <section id="result" hidden aria-labelledby="result-title">
+      <h2 id="result-title">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>
+        VRChat用の動画URL
+      </h2>
+      <div class="share">
+        <input id="movie" type="text" aria-labelledby="result-title" readonly spellcheck="false">
+        <button id="copy" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></svg>
+          <span>URLをコピー</span>
+        </button>
+      </div>
+      <small id="instructions"></small>
+      <p role="status" id="copied"></p>
+    </section>
+    <footer>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/></svg>
+      <p>中央のQRには作品のURLが入ります。URLは動画を見る人に公開されます。作品の映像や音声は取得しません。</p>
+    </footer>
+  </main>
+</body>
+</html>

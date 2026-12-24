@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+images:
+  - name: ghcr.io/o-tr/vrcoverlay-generator
+    newTag: v0.2.0
+  - name: ghcr.io/o-tr/vrcoverlay-generator-web
+    newTag: v0.2.0
+configMapGenerator:
+  - name: vrcoverlay-config
+    literals:
+      - PUBLIC_ORIGIN=https://qr.example.org
+      - S3_NORMAL_ENDPOINT=https://storage.example.org
+      - S3_NORMAL_BUCKET=example-movies
+      - S3_NORMAL_PUBLIC_BASE_URL=https://media.example.org/movies

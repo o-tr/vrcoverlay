@@ -1,0 +1,2 @@
+ffmpeg -v error -y -f lavfi -i "color=red:s=640x360:r=30:d=1" -f lavfi -i "color=lime:s=640x360:r=30:d=1" -f lavfi -i "color=blue:s=640x360:r=30:d=1" -filter_complex "[0:v][1:v][2:v]concat=n=3:v=1:a=0" -c:v libvpx-vp9 "$PSScriptRoot/colors.webm"
+ffmpeg -v error -y -stream_loop 21 -i "$PSScriptRoot/colors.webm" -an -vf fps=10 -c:v libx264 -g 10 -keyint_min 10 -crf 14 -pix_fmt yuv420p -movflags +faststart "$PSScriptRoot/qr-transport/clock.mp4"

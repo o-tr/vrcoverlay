@@ -1,0 +1,361 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { encode } from '../encode.mjs';
+import { allowed, playbackUrl } from '../shared/format.mjs';
+import { app, settings } from '../server.mjs';
+import { storage } from '../storage.mjs';
+
+const url = 'https://example.org/watch/81756595';
+const input = { url, seconds: 3 };
+const tracked = url + '?utm_source=fixture&utm_medium=share&fbclid=' + 'a'.repeat(128);
+const options = { windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 20000 };
+function config(t, origin = '') {
+  const dir = mkdtempSync(join(tmpdir(), 'qr-service-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'rules.txt');
+  writeFileSync(file, '# test\nhttps://example.org/watch/{digits}\nhttps://example.org/v?q={slug}\nhttps://media.example.org/one\n');
+  return settings({ ANCHOR_BOARD: process.env.ANCHOR_BOARD, URL_PATTERNS: file, DATA_DIR: dir, PUBLIC_ORIGIN: origin });
+}
+
+async function listen(t, cfg, store, renderer) {
+  const {server, stop} = app(cfg, store, renderer);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(stop);
+  const base = 'http://127.0.0.1:' + server.address().port;
+  function post(value, headers = {}) {
+    return fetch(base + '/api/jobs', { method:'POST', body: JSON.stringify(value),
+      headers: { 'Content-Type':'application/json', Origin:cfg.origin || base, ...headers } });
+  }
+  return { base, post, get: (path, options) => fetch(base + path, options) };
+}
+
+async function waitForJob(get, key) {
+  for (let i = 0; i < 200; i++) {
+    const job = await (await get('/api/jobs/' + key)).json();
+    if (job.state === 'ready' || job.state === 'failed') return job;
+    await delay(50);
+  }
+  assert.fail('encoding timeout');
+}
+
+test('the client, server and C++ renderer agree on the complete URL', t => {
+  const { patterns, board, rules } = config(t);
+  const exact = 'https://media.example.org/one';
+  const slug = 'https://example.org/v?q=aa_2-3';
+  const max = url.padEnd(110, '1');
+  for (const value of [url, exact, slug, max, max + '0', exact + '/', slug + '&x=1',
+      url + '?ref=1', url + '#foo', url + '/', 'http://example.org/watch/2',
+      'https://example.org/watch/2x', 'https://other.example.org/watch/2', 'https://example.org/watch/']) {
+    const accepted = [url, exact, slug, max].includes(value);
+    assert.equal(allowed(value, patterns), accepted, value);
+    const check = spawnSync(board, ['--qr-patterns', rules, '--url', value, '--check-url'], options);
+    assert.equal(check.status, accepted ? 0 : 2, value);
+  }
+  assert.throws(() => settings({ PUBLIC_ORIGIN: 'https://example.org/path' }), /PUBLIC_ORIGIN/);
+});
+
+test('bundled on-demand URLs agree across the client, native policy, and jobs API', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'qr-default-policy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfg = settings({ ANCHOR_BOARD: process.env.ANCHOR_BOARD, DATA_DIR: dir });
+  const netflix = 'https://www.netflix.com/watch/81756595';
+  const nicoSm = 'https://www.nicovideo.jp/watch/sm43887707';
+  const nicoSo = 'https://www.nicovideo.jp/watch/so23335421';
+  const abema = 'https://abema.tv/video/episode/90-2062_s1_p730';
+  const queryless = [netflix, nicoSm, nicoSo, abema];
+  const supported = [
+    netflix,
+    'https://www.primevideo.com/detail/0HU8NSAWO6AEW0DH1RNPMTRGLP',
+    'https://www.primevideo.com/-/ja/detail/0HU8NSAWO6AEW0DH1RNPMTRGLP',
+    'https://www.amazon.co.jp/gp/video/detail/B0DMVRH48Q',
+    abema,
+    nicoSm,
+    nicoSo,
+  ];
+  const rejected = [
+    'https://www.primevideo.com/help',
+    'https://www.amazon.co.jp/gp/video/storefront',
+    'https://www.amazon.co.jp/dp/B0DMVRH48Q',
+    'https://abema.tv/video/title/89-118',
+    'https://abema.tv/now-on-air/abema-news',
+    'https://www.nicovideo.jp/watch/lv345479724',
+    'https://live.nicovideo.jp/watch/lv345479724',
+    'https://nico.ms/sm43887707',
+    'https://www.nicovideo.jp/watch/sm43887707x',
+    ...supported.filter(url => !queryless.includes(url)).map(url => url + '?ref=share'),
+    ...supported.flatMap(url => [url + '#fragment', url + '/', url + '?t=90#fragment']),
+    'https://www.netflix.com.example.org/watch/81756595?ref=share',
+    'https://www.netflix.com/watch/81756595/?ref=share',
+    'https://www.netflix.com/account?ref=share',
+    'https://www.nicovideo.jp/watch/lv345479724?ref=share',
+    'https://www.nicovideo.jp/watch/%73m43887707?ref=share',
+    'https://www.nicovideo.jp:443/watch/sm43887707?ref=share',
+    'https://abema.tv/video/title/89-118?ref=share',
+    'https://abema.tv/now-on-air/abema-news?ref=share',
+    'https://abema.tv/video/episode/%39%30-2062_s1_p730?ref=share',
+    'https://www.abema.tv/video/episode/90-2062_s1_p730?ref=share',
+  ];
+  const lookedUp = [];
+  const store = {
+    origin: 'https://media.example.org',
+    find(key) {
+      lookedUp.push(key);
+      return { seconds: 10, bytes: 5, movieUrl: this.origin + '/v6/' + key + '.mp4' };
+    },
+    close() {},
+  };
+  const { get, post } = await listen(t, cfg, store, () => assert.fail('no render in policy test'));
+  const { patterns } = await (await get('/api/config')).json();
+  for (const [urls, expected] of [[supported, true], [rejected, false]]) {
+    for (const url of urls) {
+      assert.equal(allowed(url, patterns), expected, url);
+      const result = spawnSync(cfg.board, ['--qr-patterns', cfg.rules, '--url', url, '--check-url'], options);
+      assert.equal(result.status, expected ? 0 : 2, url);
+      const response = await post({ url });
+      assert.equal(response.status, expected ? 200 : 400, url);
+      const job = await response.json();
+      if (expected) {
+        assert.equal(job.reused, true);
+        assert.equal(job.key, createHash('sha256').update(url).digest('hex'));
+      }
+    }
+  }
+  assert.equal(lookedUp.length, supported.length, 'unsupported URLs never reach storage');
+  for (const url of supported.filter(value => !queryless.includes(value))) {
+    const before = lookedUp.length;
+    const trackedPrime = url + '?utm_source=fixture';
+    assert.equal(playbackUrl(trackedPrime, patterns), url);
+    assert.equal((await post({ url: trackedPrime })).status, 200);
+    assert.equal(playbackUrl(trackedPrime + '&resume=39', patterns), null);
+    assert.equal((await post({ url: trackedPrime + '&resume=39', seconds: 3 })).status, 400);
+    assert.equal(lookedUp.length, before + 1, 'unknown Prime parameters are not dropped or looked up');
+  }
+  for (const url of queryless) {
+    for (const suffix of ['?', '?start=94&ref=share&extra=fixture', '?signature=synthetic&token=fixture']) {
+      const input = url + suffix;
+      assert.equal(playbackUrl(input, patterns), url, input);
+      assert.equal(playbackUrl(input, ['https://example.org/watch/{digits}']), null);
+      assert.equal(allowed(input, patterns), false, input);
+      const raw = spawnSync(cfg.board, ['--qr-patterns', cfg.rules, '--url', input, '--check-url'], options);
+      assert.equal(raw.status, 2, 'native matcher does not sanitize input');
+      const response = await post({ url: input });
+      assert.equal(response.status, 200, input);
+      const job = await response.json();
+      assert.equal(job.reused, true);
+      assert.equal(job.key, createHash('sha256').update(url).digest('hex'));
+      assert.equal(job.movieUrl, 'https://media.example.org/v6/' + job.key + '.mp4');
+    }
+  }
+});
+
+test('form and HTTP API remove known tracking, but the native playback policy stays exact', async t => {
+  const cfg = config(t);
+  const query = 'https://example.org/v?q=aa_2-3';
+  const accepted = [
+    [tracked, url],
+    [url + '?UTM_CAMPAIGN=fixture%20campaign&gclid=x-y_1&wbraid=a+b', url],
+    [url + '?dclid=1&gbraid=2&msclkid=3&ttclid=4&fbclid=', url],
+    ['https://example.org/v?utm_term=fixture&q=aa_2-3&utm_content=a', query],
+    [url, url],
+    [query, query],
+  ];
+  const rejected = [
+    url + '?utm_source=fixture&token=synthetic',
+    url + '?utm_source=fixture&X-Amz-Signature=synthetic',
+    url + '?utm_source=fixture&start=3',
+    url + '?utm_undefined=fixture',
+    url + '?ref=fixture',
+    url + '?utm_source=fixture#private',
+    url + '?%75tm_source=fixture',
+    url + '?utm_source=fixture;sig=synthetic',
+    url + '?utm_source=fixture%ZZ',
+    url + '?utm_source=fixture%0D',
+    url + '?utm_source',
+    url + '?utm_source=ok&',
+    (url + '?utm_source=').padEnd(2001, 'a'),
+    query + '&utm_source=fixture&other=1',
+    'https://EXAMPLE.org/watch/81756595?utm_source=fixture',
+    'https://synthetic@example.org/watch/81756595?utm_source=fixture',
+    'https://example.org:443/watch/81756595?utm_source=fixture',
+    'https://example.org/watch/%381756595?utm_source=fixture',
+  ];
+  const keys = [];
+  const store = {
+    origin: 'https://media.example.org',
+    find(key) {
+      keys.push(key);
+      return { seconds: 10, bytes: 5, movieUrl: this.origin + '/' + key + '.mp4' };
+    },
+    close() {},
+  };
+  const { post } = await listen(t, cfg, store, () => assert.fail('no renderer for a cache hit'));
+  assert(tracked.length > 110);
+  for (const [value, clean] of accepted) {
+    assert.equal(playbackUrl(value, cfg.patterns), clean, value);
+    const response = await post({ url: value });
+    assert.equal(response.status, 200, value);
+    const job = await response.json();
+    assert.equal(job.key, createHash('sha256').update(clean).digest('hex'));
+    assert(!JSON.stringify(job).includes('fixture'));
+  }
+  assert.equal(keys.length, accepted.length);
+  assert.equal(new Set(keys).size, 2);
+  for (const value of rejected) {
+    assert.equal(playbackUrl(value, cfg.patterns), null, value);
+    assert.equal((await post({ url: value })).status, 400, value);
+  }
+  assert.equal((await post({ url: tracked.padEnd(4096, 'a') })).status, 413);
+  assert.equal(keys.length, accepted.length, 'rejected input must not touch storage');
+  const dirty = url + '?utm_source=fixture';
+  assert.equal(allowed(dirty, cfg.patterns), false);
+  const raw = spawnSync(cfg.board, ['--qr-patterns', cfg.rules, '--url', dirty, '--check-url'], options);
+  assert.equal(raw.status, 2, 'native URLs must already be clean and allowlisted');
+});
+
+test('only permitted patterns and valid integer lengths start a job', async t => {
+  const cfg = config(t);
+  let requests = 0;
+  const store = { origin: 'https://media.example.org', find() { requests++; }, close() {} };
+  const { get, post } = await listen(t, cfg, store, () => { requests++; });
+  assert.equal((await get('/api/healthz')).status, 200);
+  assert.equal((await get('/api/healthz', { method: 'HEAD' })).status, 200);
+  assert.equal((await get('/api/jobs')).status, 405);
+  assert.equal((await get('/')).status, 404);
+  assert.deepEqual(await (await get('/api/config')).json(), { patterns: cfg.patterns, maxSeconds: 14400 });
+  for (const body of [null, { id: 73, seconds: 4 }, { ...input, id: 73 }, { url: 'other' }, {url: url+'?q', seconds:5},
+      {url: 'https://example.org/title/123', seconds:5}, ...[0, -1, 0.5, '30', 14401].map(seconds => ({url, seconds}))]) {
+    assert.equal((await post(body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await post(input, { 'Content-Type':'text/plain' })).status, 415);
+  assert.equal((await post(input, { Origin:'https://other.example.org' })).status, 403);
+  assert.equal((await post({ ...input, url: url.padEnd(4096, '1') })).status, 413);
+  assert.equal((await get('/api/jobs/' + '0'.repeat(64))).status, 404);
+  assert.equal((await get('/videos/' + '0'.repeat(64) + '.mp4')).status, 404);
+  assert.equal(requests, 0);
+});
+
+test('a proxy origin controls submissions but cannot change the S3 playback URL', async t => {
+  const cfg = config(t, 'https://qr.example.org');
+  const s3 = storage({
+    S3_NORMAL_ENDPOINT: 'https://storage.example.org', S3_NORMAL_BUCKET: 'example-movies',
+    S3_NORMAL_PUBLIC_BASE_URL: 'https://media.example.org/movies',
+    S3_NORMAL_ACCESS_KEY: 'testing', S3_NORMAL_SECRET_KEY: 'testing',
+  });
+  const expected = 'https://media.example.org/movies/v6/';
+  s3.find = async key => ({ seconds: 123, bytes: 1234, movieUrl: expected + key + '.mp4' });
+  const { post } = await listen(t, cfg, s3);
+  const first = await (await post({ url })).json();
+  assert(first.reused);
+  assert.equal(first.movieUrl, expected + first.key + '.mp4');
+  assert.equal((await post(input, { Origin:'https://other.example.org' })).status, 403);
+  assert.throws(() => storage({}), /S3_NORMAL_ACCESS_KEY/);
+});
+
+test('the shortest allowed movie reports one second of progress', async t => {
+  const { board, rules, dataDir } = config(t);
+  const progress = [];
+  await encode({ board, rules, url, seconds: 1, output: join(dataDir, 'one.mp4'), maxBytes: 1024 * 1024,
+    signal: AbortSignal.timeout(15000), progress: n => progress.push(n) });
+  assert.equal(progress.at(-1), 1);
+});
+
+test('real FFmpeg and AWS SDK store a queryless 1 fps QR movie without replacing the legacy object', { timeout: 60000 }, async t => {
+  const { board, dataDir } = config(t);
+  const cfg = settings({ ANCHOR_BOARD: board, DATA_DIR: dataDir });
+  const url = 'https://abema.tv/video/episode/90-2062_s1_p730';
+  const sharedUrl = url + '?t=94&extra=fixture&ref=share&fbclid=' + 'a'.repeat(128);
+  const expectedKey = createHash('sha256').update(url).digest('hex');
+  const legacyPath = '/example-movies/v3/' + expectedKey + '.mp4';
+  const path = '/example-movies/v6/' + expectedKey + '.mp4';
+  const seconds = 33;
+  let movie;
+  const requests = [];
+  const endpoint = createServer(async (req, res) => {
+    const { method, headers } = req;
+    const pathname = req.url.split('?')[0];
+    requests.push({ method, pathname });
+    if (pathname === legacyPath && method === 'HEAD') {
+      return res.writeHead(200, {
+        'content-type': 'video/mp4', 'content-length': 19432, 'x-amz-meta-seconds': '3',
+      }).end();
+    }
+    if (pathname !== path) return res.writeHead(404).end();
+    if (method === 'HEAD') {
+      if (!movie) return res.writeHead(404).end();
+      return res.writeHead(200, {
+        'content-type': movie.type, 'content-length': movie.bytes.length, 'x-amz-meta-seconds':movie.seconds,
+      }).end();
+    }
+    if (method !== 'PUT' || movie) return res.writeHead(412).end();
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    movie = {
+      bytes: Buffer.concat(chunks), type: headers['content-type'], seconds: headers['x-amz-meta-seconds'],
+      condition: headers['if-none-match'], digest: headers['x-amz-checksum-sha256'],
+    };
+    res.writeHead(200, { ETag: '"test"' }).end();
+  });
+  endpoint.listen(0, '127.0.0.1');
+  await once(endpoint, 'listening');
+  t.after(() => endpoint.close());
+  const host = 'http://127.0.0.1:' + endpoint.address().port;
+  const store = storage({
+    S3_NORMAL_ENDPOINT: host, S3_NORMAL_BUCKET: 'example-movies', S3_NORMAL_PUBLIC_BASE_URL: host + '/example-movies',
+    S3_NORMAL_ACCESS_KEY:'test', S3_NORMAL_SECRET_KEY:'test',
+  });
+  const { get, post } = await listen(t, cfg, store);
+  assert.equal((await post({url})).status, 400);
+  const first = await post({ url: sharedUrl, seconds });
+  assert.equal(first.status, 202);
+  const { key } = await first.json();
+  assert.equal(key, expectedKey);
+  const job = await waitForJob(get, key);
+  assert.equal(job.state, 'ready');
+  assert.equal(job.movieUrl, host + path);
+  assert.equal(movie.type, 'video/mp4');
+  assert.equal(movie.seconds, String(seconds));
+  assert.equal(movie.bytes.length, job.bytes);
+  assert.equal(movie.condition, '*');
+  assert.equal(movie.digest, createHash('sha256').update(movie.bytes).digest('base64'));
+  for (const value of [{ url }, { url: url + '?position=900&ref=second-share', seconds: 100 }]) {
+    const cached = await post(value);
+    assert.equal(cached.status, 200);
+    const found = await cached.json();
+    assert(found.reused);
+    assert.equal(found.movieUrl, job.movieUrl);
+    assert.equal(found.seconds, seconds);
+  }
+  assert(requests.every(r => r.pathname === path));
+  assert.equal(requests.filter(r => r.method === 'PUT').length, 1);
+  const file = join(cfg.dataDir, 'downloaded.mp4');
+  writeFileSync(file, movie.bytes);
+  const { streams: [video], frames } = JSON.parse(execFileSync('ffprobe', [
+    '-v', 'error', '-select_streams', 'v:0', '-show_frames', '-show_streams',
+    '-show_entries', 'stream=width,height,avg_frame_rate:frame=pts_time,key_frame', '-of', 'json', file,
+  ], options));
+  assert.equal(video.width, 1024);
+  assert.equal(video.height, 576);
+  assert.equal(video.avg_frame_rate, '1/1');
+  assert.deepEqual(frames.map(frame => Number(frame.pts_time)), Array.from({ length: seconds }, (_, i) => i));
+  assert.deepEqual(frames.flatMap((frame, i) => frame.key_frame ? [i] : []), [0, 30]);
+  const raw = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', 'pipe:0', '-an', '-fps_mode', 'passthrough',
+    '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], { ...options, input: movie.bytes });
+  const decoder = process.env.ANCHOR_TESTS || join(dirname(cfg.board), 'anchor-tests' + (process.platform === 'win32' ? '.exe' : ''));
+  const result = execFileSync(decoder, ['--url-frames', url, '0', '1', String(seconds)], { ...options, input: raw });
+  assert.match(String(result), /165 QR verified, t=0\.\.32/);
+  for (const second of [0, 1, 15, 29, 30, 31, 32]) {
+    const frame = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-ss', String(second), '-i', file, '-an',
+      '-frames:v', '1', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], options);
+    const found = execFileSync(decoder, ['--url-frames', url, String(second), '1', '1'], { ...options, input: frame });
+    assert.match(String(found), /5 QR verified/);
+  }
+});

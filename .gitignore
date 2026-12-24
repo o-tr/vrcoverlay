@@ -1,0 +1,14 @@
+/build/
+/anchors/
+/generator/node_modules/
+.env
+.env.*
+!.env.example
+/deploy/local/
+/verification/
+*.log
+*.key
+*.pem
+*.pfx
+*.p12
+/generator/dist/

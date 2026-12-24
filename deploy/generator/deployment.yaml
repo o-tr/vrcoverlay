@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vrcoverlay-generator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vrcoverlay-generator
+  template:
+    metadata:
+      labels:
+        app: vrcoverlay-generator
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: ghcr.io/o-tr/vrcoverlay-generator-web
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: API_UPSTREAM
+              value: 127.0.0.1:3000
+            - name: S3_NORMAL_PUBLIC_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: vrcoverlay-config
+                  key: S3_NORMAL_PUBLIC_BASE_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+          volumeMounts:
+            # The image renders its config from the template at startup.
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+            - name: nginx-tmp
+              mountPath: /tmp
+        - name: generator
+          image: ghcr.io/o-tr/vrcoverlay-generator
+          ports:
+            - name: api
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: vrcoverlay-config
+            - secretRef:
+                name: vrcoverlay-s3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 192Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+              ephemeral-storage: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /api/healthz
+              port: api
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/healthz
+              port: api
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - name: movies
+              mountPath: /data
+      volumes:
+        - name: movies
+          emptyDir:
+            sizeLimit: 192Mi
+        - name: nginx-conf
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: nginx-tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vrcoverlay-generator-svc
+spec:
+  type: ClusterIP
+  selector:
+    app: vrcoverlay-generator
+  ports:
+    - name: http
+      protocol: TCP
+      port: 3000
+      targetPort: http

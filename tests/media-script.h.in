@@ -1,0 +1,4 @@
+#pragma once
+// Bundle the tested script in the executable. Never load executable page
+// scripts from the current working directory.
+inline constexpr wchar_t mediaSessionScript[]=LR"JS_PROBE(@MEDIA_SESSION_JS@)JS_PROBE";

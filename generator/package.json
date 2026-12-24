@@ -1,0 +1,23 @@
+{
+  "name": "vrcoverlay-generator",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1013.0",
+    "@aws-sdk/lib-storage": "3.1013.0",
+    "@hono/node-server": "2.1.13",
+    "hono": "5.0.5"
+  },
+  "devDependencies": {
+    "vite": "8.4.5"
+  }
+}

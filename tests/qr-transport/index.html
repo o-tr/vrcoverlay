@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VRCOverlay timing test</title>
+<style>body{margin:0;background:black}video{display:block;width:100vw;height:100vh;object-fit:fill}</style>
+<video muted autoplay playsinline src="clock.mp4"></video>
+<script>
+// Simulate a slow single-page player. The initial QR is already available
+// before the page publishes its transport controls.
+const player=document.querySelector("video");
+setTimeout(()=>{
+  navigator.mediaSession.setActionHandler("seekto",event=>{
+    player.currentTime=event.seekTime;
+  });
+},1250);
+
+// Only used by the local --sync-test. Mimic an imprecise seek landing
+// and a player clock initially 4.718 s behind the QR at t=39 s.
+window.startDriftTest=()=>{
+  player.pause();
+  player.currentTime=34.281706;
+  window.driftSeeks=0;
+  navigator.mediaSession.setActionHandler("seekto",({seekTime})=>{
+    ++window.driftSeeks;
+    setTimeout(()=>{player.currentTime=seekTime-3.075},210);
+  });
+  return true;
+};
+</script>

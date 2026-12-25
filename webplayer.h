@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include "playback-clock.h"
+#include "playback-navigation.h"
 #include "media-script.h"
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -26,6 +27,15 @@ struct WebPlayer {
         std::wstring state;
     };
     std::shared_ptr<Feedback> feedback;
+    std::shared_ptr<PlaybackNavigation> navigation;
+    struct Startup {
+        enum class Stage { waiting, pending, done, unmute };
+        PlaybackSite site;
+        ULONGLONG sent{};
+        Stage stage=Stage::waiting;
+    };
+    std::shared_ptr<Startup> startup;
+    bool loginShown=false,autoOpened=false;
     std::wstring target;
     static constexpr UINT toggleMessage=WM_APP+7;
     static constexpr DWORD transparent=WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT;
@@ -128,16 +138,23 @@ struct WebPlayer {
         initialize(profilePath(demo));
     }
 
-    void enablePageMedia(const std::wstring& url) {
+    static std::wstring pageCondition(const std::wstring& url) {
         winrt::Windows::Foundation::Uri uri(url);
         auto quote=[](const winrt::hstring& s) {
             return std::wstring(winrt::Windows::Data::Json::JsonValue::CreateStringValue(s).Stringify());
         };
         auto origin=url.substr(0,url.find(L'/',8));
-        auto scope=L"location.origin==="+quote(winrt::hstring(origin));
-        target=scope+L" && location.pathname==="+quote(uri.Path());
-        if(!uri.Query().empty()) target+=L" && location.search==="+quote(uri.Query());
-        auto js=L"if("+scope+L"){\n"+mediaSessionScript+L"\n}";
+        auto condition=L"location.origin==="+quote(winrt::hstring(origin))+L" && location.pathname==="+quote(uri.Path());
+        if(!uri.Query().empty()) condition+=L" && location.search==="+quote(uri.Query());
+        return condition;
+    }
+
+    // Both the viewer and its offline probe install the same script before
+    // navigation. The site comes from the approved QR, never from a redirect.
+    void installPlayback(std::wstring condition,PlaybackSite site) {
+        target=std::move(condition);
+        const auto name=site==PlaybackSite::prime?L"prime":site==PlaybackSite::nico?L"nico":L"standard";
+        auto js=L"if("+target+L"){\n"+mediaSessionScript+L"('"+name+L"');\n}";
         auto result=std::make_shared<HRESULT>(E_PENDING);
         auto complete=Microsoft::WRL::Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
             [result](HRESULT hr,LPCWSTR)->HRESULT{*result=hr;return S_OK;});
@@ -149,12 +166,13 @@ struct WebPlayer {
             if(*result==E_PENDING) MsgWaitForMultipleObjects(0,nullptr,FALSE,15,QS_ALLINPUT);
         }
         direct=SUCCEEDED(*result);
+        if(direct && site!=PlaybackSite::standard) startup=std::make_shared<Startup>(site);
     }
 
     void releaseSync() {
         if(!feedback) return;
         feedback.reset();
-        view->ExecuteScript(L"window.__vrcMediaTrial?.release()",nullptr);
+        view->ExecuteScript(L"window.__vrcPlayback?.release()",nullptr);
     }
 
     // Mute this WebView without changing the site's player, the user's
@@ -186,7 +204,7 @@ struct WebPlayer {
         if(f.state==L"manual-rate") return L"  手動速度";
         if(f.state==L"unavailable") return L"  操作待ち";
         if(f.state==L"threw") return L"  再生操作エラー";
-        if(f.state==L"called" || f.state==L"settling") return L"  同期中";
+        if(f.state==L"called" || f.state==L"nico-seek" || f.state==L"settling") return L"  同期中";
         wchar_t text[80]{};
         const auto mode=
             f.previous.motion==anchor::Motion::coast ? L"時刻推定中" : L"自動同期";
@@ -194,7 +212,53 @@ struct WebPlayer {
         return text;
     }
 
+    void prepareSite() {
+        if(!startup) return;
+        using Stage=Startup::Stage;
+        // F2 hands control to the viewer. Never undo a manual choice made
+        // during startup, even if a script result is already in flight.
+        if(!hidden && navigation && navigation->atPlayer()) {
+            startup.reset();
+            return;
+        }
+        auto& setup=*startup;
+        const auto now=GetTickCount64();
+        const bool active=navigation && navigation->atPlayer() && !qrMuted && hidden;
+        if(setup.stage==Stage::done || setup.stage==Stage::unmute) {
+            if(setup.stage==Stage::unmute && setup.site==PlaybackSite::prime && active && now-setup.sent<500) {
+                // Amazon documents M as a toggle. Deliver a single key pair to
+                // this WebView only, with no text input or system-wide keys.
+                const auto down=view->CallDevToolsProtocolMethod(L"Input.dispatchKeyEvent",
+                    LR"({"type":"rawKeyDown","key":"m","code":"KeyM","windowsVirtualKeyCode":77})",nullptr);
+                const auto up=view->CallDevToolsProtocolMethod(L"Input.dispatchKeyEvent",
+                    LR"({"type":"keyUp","key":"m","code":"KeyM","windowsVirtualKeyCode":77})",nullptr);
+                std::wcout<<(SUCCEEDED(down) && SUCCEEDED(up) ? L"Player: requested Prime Video unmute" :
+                    L"Player: Prime Video shortcut unavailable")<<std::endl;
+            }
+            startup.reset();
+            return;
+        }
+        if(!active || setup.stage==Stage::pending || now-setup.sent<500) return;
+        const auto expr=L"("+target+L") && window.__vrcPlayback?.preparePlayer()";
+        auto done=Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+            [weak=std::weak_ptr<Startup>(startup)](HRESULT hr,LPCWSTR data)->HRESULT {
+                auto s=weak.lock();
+                if(!s) return S_OK;
+                s->stage=Stage::waiting;
+                if(FAILED(hr) || !data) return S_OK;
+                const std::wstring_view reply(data);
+                if(reply==L"\"unmute\"") s->stage=Stage::unmute;
+                else if(reply==L"\"done\"" || reply==L"\"fullscreen\"") s->stage=Stage::done;
+                return S_OK;
+            });
+        setup.stage=Stage::pending;
+        setup.sent=now;
+        if(FAILED(view->ExecuteScript(expr.c_str(),done.Get()))) setup.stage=Stage::waiting;
+    }
+
     void sync(anchor::PlaybackTarget goal) {
+        if(signingIn()) {feedback.reset();return;}
+        if(direct && startup) prepareSite();
         if(!direct || goal.seconds<0) {releaseSync();return;}
         auto now=GetTickCount64();
         if(!feedback) feedback=std::make_shared<Feedback>();
@@ -214,9 +278,9 @@ struct WebPlayer {
         // All board timing and rate limits use monotonic clocks.
         auto sent=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        auto expr=L"("+target+L") ? window.__vrcMediaTrial?.align("+std::to_wstring(goal.seconds)+
+        auto expr=L"("+target+L") ? window.__vrcPlayback?.align("+std::to_wstring(goal.seconds)+
             L",'"+motion+L"',"+std::to_wstring(sent)+
-            L","+std::to_wstring(contentSeconds)+L") : window.__vrcMediaTrial?.release(true)";
+            L","+std::to_wstring(contentSeconds)+L") : window.__vrcPlayback?.release(true)";
         auto done=Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
             [state=std::weak_ptr<Feedback>(feedback),request,goal,now,motion](HRESULT hr,LPCWSTR data)->HRESULT {
                 auto response=state.lock();
@@ -249,8 +313,10 @@ struct WebPlayer {
             Callback<ICoreWebView2NavigationStartingEventHandler>(
                 [allow](ICoreWebView2*,ICoreWebView2NavigationStartingEventArgs* e)->HRESULT {
                     LPWSTR destination=nullptr;
-                    bool permitted=SUCCEEDED(e->get_Uri(&destination)) && destination &&
-                                   allow(std::wstring_view(destination));
+                    UINT64 id{};
+                    bool permitted=SUCCEEDED(e->get_NavigationId(&id)) &&
+                                   SUCCEEDED(e->get_Uri(&destination)) && destination &&
+                                   allow(std::wstring_view(destination),id);
                     CoTaskMemFree(destination);
                     return permitted?S_OK:e->put_Cancel(TRUE);
                 }).Get(),&token));
@@ -261,14 +327,70 @@ struct WebPlayer {
                 }).Get(),&token));
     }
 
+    bool signingIn() const {return navigation && navigation->signingIn();}
+
+    // Observe only the top-level URL. Authentication stays in this WebView
+    // so the site's own redirects, form submissions and challenges survive.
+    void watchNavigation(const std::shared_ptr<PlaybackNavigation>& route) {
+        using Microsoft::WRL::Callback;
+        navigation=route;
+        restrictNavigation([route](std::wstring_view uri,UINT64 id){return route->starting(uri,id);});
+        EventRegistrationToken token{};
+        check_hresult(view->add_SourceChanged(
+            Callback<ICoreWebView2SourceChangedEventHandler>(
+                [route](ICoreWebView2* sender,ICoreWebView2SourceChangedEventArgs*)->HRESULT {
+                    LPWSTR source=nullptr;
+                    if(SUCCEEDED(sender->get_Source(&source)) && source)
+                        route->changed(source,GetTickCount64());
+                    CoTaskMemFree(source);
+                    return S_OK;
+                }).Get(),&token));
+        check_hresult(view->add_NavigationCompleted(
+            Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                [route](ICoreWebView2* sender,ICoreWebView2NavigationCompletedEventArgs* e)->HRESULT {
+                    UINT64 id{};
+                    if(FAILED(e->get_NavigationId(&id))) return S_OK;
+                    BOOL ok=FALSE;
+                    e->get_IsSuccess(&ok);
+                    Microsoft::WRL::ComPtr<ICoreWebView2NavigationCompletedEventArgs2> http;
+                    int status{};
+                    if(SUCCEEDED(e->QueryInterface(IID_PPV_ARGS(&http))) &&
+                       SUCCEEDED(http->get_HttpStatusCode(&status)) && status>=400) ok=FALSE;
+                    LPWSTR source=nullptr;
+                    if(FAILED(sender->get_Source(&source)) || !source) ok=FALSE;
+                    route->completed(id,ok!=FALSE,source?source:L"",GetTickCount64());
+                    CoTaskMemFree(source);
+                    return S_OK;
+                }).Get(),&token));
+    }
+
+    // Change focus and navigate outside WebView callbacks. Respect F2 if
+    // the user already had the controls open or hides them during sign-in.
+    void updateLogin(HWND preview) {
+        if(!signingIn()) return;
+        using Action=PlaybackNavigation::Action;
+        const auto action=navigation->poll(GetTickCount64());
+        if(action==Action::resume) {
+            if(autoOpened && !hidden) toggle(preview);
+            loginShown=autoOpened=false;
+            return;
+        }
+        if(!loginShown) {
+            loginShown=true;
+            autoOpened=hidden;
+            if(autoOpened) toggle(preview);
+        }
+        if(action==Action::returnToPlayer && FAILED(view->Navigate(navigation->entry.c_str())))
+            std::wcout<<L"Player: could not reopen playback page"<<std::endl;
+    }
+
     HWND start(const std::wstring& url) {
         if(!url.starts_with(L"https://")) throw std::runtime_error("Expected an HTTPS QR URL");
         if(!window) prepare(false);
         // The QR is checked against the full URL policy before startup.
-        const auto root=url.substr(0,url.find(L'/',8))+L"/";
-        restrictNavigation([root](std::wstring_view url){return url.starts_with(root);});
-        enablePageMedia(url);
-        check_hresult(view->Navigate(url.c_str()));
+        watchNavigation(std::make_shared<PlaybackNavigation>(url));
+        installPlayback(pageCondition(url),navigation->site);
+        check_hresult(view->Navigate(navigation->entry.c_str()));
         return window;
     }
 

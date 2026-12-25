@@ -206,7 +206,7 @@ void openLogin(WebPlayer& web,HWND owner,const LoginService& service) {
         (r.left+r.right-w)/2,(r.top+r.bottom-h)/2,w,h,owner,nullptr,wc.hInstance,nullptr);
     if(!web.window) throw_last_error();
     web.initialize(WebPlayer::profilePath(false));
-    web.restrictNavigation([service,host=web.window,title](std::wstring_view uri) {
+    web.restrictNavigation([service,host=web.window,title](std::wstring_view uri,UINT64) {
         if(!service.permits(uri)) {
             SetWindowTextW(host,L"この移動先には対応していません  |  F2 または × で戻る");
             return false;
@@ -308,7 +308,7 @@ int wmain(int argc,wchar_t** argv) try {
         playingUrl.clear();
         fitPreview(wnd,{960,540});
     };
-    while(IsWindow(wnd) && (!player || IsWindow(player->source))) {
+    while(IsWindow(wnd) && (!player || IsWindow(player->web.window))) {
         {
             auto system=overlay.system;
             vr::VREvent_t event{};
@@ -333,7 +333,7 @@ int wmain(int argc,wchar_t** argv) try {
             if((msg.hwnd==wnd || IsChild(wnd,msg.hwnd)) && msg.message==WM_KEYDOWN && msg.wParam==VK_F5) {
                 tracker.reset();
             }
-            if(player && player->web.window && msg.hwnd==player->source && msg.message==WebPlayer::toggleMessage) {
+            if(player && msg.hwnd==player->web.window && msg.message==WebPlayer::toggleMessage) {
                 player->web.toggle(wnd);
                 continue;
             }
@@ -369,10 +369,24 @@ int wmain(int argc,wchar_t** argv) try {
             ready=tracker.tick(ctx.get(),overlay.shown);
             const auto& url=tracker.url();
             if(ready && player && playingUrl!=url) closePlayer();
+            if(player && player->web.signingIn()) {
+                // Stop the capture before revealing the controls. Discard
+                // the pool as well as the last texture so no login frame
+                // can enter the preview or be replayed on reacquisition.
+                if(player->source) {
+                    overlay.visible(false);
+                    overlay.texture=nullptr;
+                    player->close();
+                    crop=Crop{};
+                }
+                player->web.updateLogin(wnd);
+            }
             // Both deadlines start at the last matching QR, including a
             // single corner. The separate login view has no QR lifetime.
             if(ready) lastQr=tracker.lastSeen();
-            if(player && playerTimeout && now>=lastQr+playerTimeout*1000) {
+            const bool inLogin=player && player->web.signingIn();
+            if(player && playerTimeout && now>=lastQr+playerTimeout*1000 &&
+               !(inLogin && !player->web.hidden)) {
                 std::wcout<<L"Closing idle player missing_ms="<<now-lastQr<<std::endl;
                 closePlayer();
             }
@@ -386,6 +400,14 @@ int wmain(int argc,wchar_t** argv) try {
                     std::wcout<<L"Player: hidden missing_ms="<<now-lastQr<<std::endl;
                     preview.waitText(L"QR を再検出するまで映像と音声をオフにしています",false);
                 }
+            }
+            if(player && inLogin) {
+                preview.waitText(L"ログイン待ちです。F2 で操作画面を表示・非表示にできます",false);
+            } else if(player && !player->source) {
+                player->capture(player->web.window,device);
+                size=player->size;
+                if(ready) preview.waitText(L"");
+                else preview.waitText(L"QR を再検出するまで映像と音声をオフにしています",false);
             }
             if(!player) {
                 if(!ready) preview.waitText(tracker.waiting());
@@ -412,13 +434,14 @@ int wmain(int argc,wchar_t** argv) try {
             if(!ready || !player) overlay.visible(false);
             if(player) player->web.sync(ready?tracker.playback():anchor::PlaybackTarget{});
             if(now>=nextTitle) {
-                std::wstring sync=player && player->web.direct ? player->web.syncStatus():L"";
+                std::wstring sync=player && inLogin ? L"  ログイン待ち" :
+                                  player && player->web.direct ? player->web.syncStatus():L"";
                 SetWindowTextW(wnd,(tracker.status()+sync+L"   |   F5 再検出   |   "+caption).c_str());
                 nextTitle=now+250;
             }
         }
         if(probe && (player ? now-openedAt>=14500 : now-start>=12000)) break;
-        if(!player) {
+        if(!player || !player->source) {
             waitInput(!scenePid ? 250 : tracker.idle() ? 100 : 16);
             continue;
         }

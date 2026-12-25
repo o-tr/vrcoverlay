@@ -1,22 +1,41 @@
-// Observe the standard Media Session API of this WebView's top page only.
-// The platform has no getter or public JS dispatch method for these callbacks.
-(() => {
+// The host installs this function at document start on the exact QR page.
+// Only the native route classifier can enable site-specific controls.
+(function installPlayback(site) {
   "use strict";
-  if (window !== window.top || !navigator.mediaSession || typeof MediaSession === "undefined") return;
+  if (window !== window.top) return;
+  const watchPath=window.location?.pathname;
+  const onWatchPage=()=>watchPath && window.location.pathname===watchPath;
+  // Nico reads the fullscreen button's mode while initializing the watch
+  // page. Keep unrelated settings, including their expiration metadata.
+  function preferBrowserFullscreen() {
+    const record=x=>x!==null && typeof x==="object" && !Array.isArray(x);
+    try {
+      const key="nvpc:watch";
+      const stored=window.localStorage.getItem(key);
+      const watch=stored===null ? {data:{}} : JSON.parse(stored);
+      if(!record(watch?.data)) return;
+      const size=watch.data.fullscreenSize;
+      if(size!==undefined && (!record(size) || size.data==="browser")) return;
+      watch.data.fullscreenSize={meta:{},...size,data:"browser"};
+      window.localStorage.setItem(key,JSON.stringify(watch));
+    } catch {
+      // If storage is unavailable or malformed, use the site's current mode.
+    }
+  }
+  if(site==="nico" && onWatchPage()) preferBrowserFullscreen();
+  // Media Session has no getter or public JS dispatch method for callbacks.
   const ms = navigator.mediaSession;
   const handlers = new Map(), seen = new Set();
   const actions = new Set(["play","pause","seekto","seekforward","seekbackward","stop","nexttrack","previoustrack"]);
-  const proto = MediaSession.prototype;
-  const desc = Object.getOwnPropertyDescriptor(proto, "setActionHandler");
-  if (!desc?.value) return;
-  const native = desc.value;
+  const proto = ms && typeof MediaSession!=="undefined" && MediaSession.prototype;
+  const handler = proto && Object.getOwnPropertyDescriptor(proto,"setActionHandler");
   let outcome = "idle";
   let sync = null;
   let afterAd=false;
   let candidate=null;
   let position = null;
   let pausedMedia = null;
-  const update = Object.getOwnPropertyDescriptor(proto, "setPositionState");
+  const update = proto && Object.getOwnPropertyDescriptor(proto, "setPositionState");
   if (update?.value) {
     Object.defineProperty(ms, "setPositionState", {...update, value:function setPositionState(state) {
       const result=Reflect.apply(update.value,this,arguments);
@@ -29,7 +48,7 @@
     }});
   }
   function setActionHandler(action, listener) {
-    const result = Reflect.apply(native, this, arguments);
+    const result = Reflect.apply(handler.value, this, arguments);
     if (this === ms && actions.has(action)) {
       seen.add(action);
       if (typeof listener === "function") handlers.set(action, listener);
@@ -37,7 +56,7 @@
     }
     return result;
   }
-  Object.defineProperty(ms, "setActionHandler", {...desc, value:setActionHandler});
+  if(handler?.value) Object.defineProperty(ms,"setActionHandler",{...handler,value:setActionHandler});
 
   const clamp=(x,min,max)=>Math.max(min,Math.min(max,x));
   const sameRate=(a,b)=>Math.abs(a-b)<.001;
@@ -53,6 +72,45 @@
     }
     return false;
   }
+  const visible=v=>v.clientWidth>0 && v.clientHeight>0 && v.getClientRects().length>0 &&
+    (!v.checkVisibility || v.checkVisibility({opacityProperty:true,visibilityProperty:true}));
+  function nicoContent() {
+    if(site!=="nico" || !onWatchPage()) return null;
+    // Ads can have their own playing element alongside the paused feature.
+    // Never fall back to a generic video selector for a write.
+    const videos=[...document.querySelectorAll('video[data-name="video-content"]')]
+      .filter(v=>!v.error && !v.ended && visible(v));
+    if(videos.length!==1) return null;
+    const content=videos[0];
+    if(content.paused && [...document.querySelectorAll('video')].some(
+      v=>v!==content && !v.paused && !v.ended && visible(v))) return null;
+    return content;
+  }
+  // Called only on the requested top-level watch/detail page. The host stops
+  // polling on completion so later user choices are never toggled back.
+  function preparePlayer() {
+    if(!onWatchPage()) return "wait";
+    if(site==="nico") {
+      if(document.fullscreenElement) return "done";
+      const v=nicoContent();
+      if(!v || v.readyState<1 || adVisible()) return "wait";
+      const presenter=v.closest(".PlayerPresenter");
+      if(presenter?.querySelector('button[aria-label="全画面表示を終了"]')) return "done";
+      const button=presenter?.querySelector('button[aria-label="全画面表示する"]');
+      if(!button || button.disabled) return "wait";
+      button.click();
+      return "fullscreen";
+    }
+    if(site!=="prime") return "done";
+    const videos=[...document.querySelectorAll("video")].filter(v=>!v.error && !v.ended &&
+      !v.paused && !v.seeking && v.readyState>=2 && v.clientWidth>=window.innerWidth/2 &&
+      v.clientHeight>=window.innerHeight/2 && visible(v));
+    if(videos.length!==1 || adVisible()) return "wait";
+    if(!videos[0].muted) return "done";
+    const focus=document.activeElement;
+    if(focus?.isContentEditable || focus?.matches("input,textarea,select,iframe")) return "wait";
+    return "unmute";
+  }
   function release(forgetMedia=false) {
     sync=null;
     if(forgetMedia) {candidate=null;pausedMedia=null;}
@@ -64,18 +122,18 @@
   window.addEventListener("pagehide",resetMedia);
   for(const event of ["loadstart","emptied"]) window.addEventListener(event,e=>{
     if(e.target===candidate?.video || e.target===sync?.video || e.target===pausedMedia ||
-       sync?.video===ms || candidate?.video===ms || pausedMedia===ms)
+       (ms && (sync?.video===ms || candidate?.video===ms || pausedMedia===ms)))
       resetMedia();
   },true);
   // Prefer the site's published clock. Some sites only register action
   // handlers. In that case read media state without writing to the element.
   function playback(now) {
-    const state=ms.playbackState;
-    const published=position && Number.isFinite(position.duration) && position.duration>0;
+    const state=ms?.playbackState;
+    const published=position && position.duration>0;
     let paused=state==="paused"?true:state==="playing"?false:null;
     let video;
     if(!published || paused===null) {
-      video=[...document.querySelectorAll("video")].filter(v=>!v.ended)
+      video=nicoContent() ?? [...document.querySelectorAll("video")].filter(v=>!v.ended)
         .sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];
       if(!video) return null;
       paused??=video.paused;
@@ -96,12 +154,13 @@
     release();
     if(pausedMedia!==video) pausedMedia=null;
     return sync={video,
-      lastGoal:null, tick:0, lastJump:-Infinity, lastRequest:0, attempts:0, direction:0, since:0};
+      lastGoal:null, tick:0, lastJump:-Infinity, lastRequest:0, attempts:0, loading:false, direction:0, since:0};
   }
 
-  Object.defineProperty(window,"__vrcMediaTrial", {value:Object.freeze({
+  Object.defineProperty(window,"__vrcPlayback", {value:Object.freeze({
     release,
     adVisible,
+    preparePlayer,
     align(second,motion="sample",sent=0,contentSeconds=0) {
       const now=performance.now();
       const v=playback(now);
@@ -119,10 +178,18 @@
         release(true);
         return [ad?"ad":"content",null,null,null,second];
       }
-      if(!v || v.error || !Number.isFinite(at) || !Number.isFinite(v.duration) || v.readyState<2 ||
-         v.seeking || latency>500 || !Number.isFinite(second) || second<0 || second>=v.duration) {
+      if(!v || v.error || !Number.isFinite(at) || v.seeking || latency>500 ||
+         !Number.isFinite(second) || second<0 || (contentSeconds && second>=contentSeconds)) {
         return result("waiting");
       }
+      const error=second-at;
+      const magnitude=Math.abs(error);
+      const jump=magnitude>5;
+      // A streaming player can report only the current segment's duration.
+      // Seeking via its handler is what requests the distant segment. Keep
+      // the readiness checks for small corrections during a buffer stall.
+      const loading=!Number.isFinite(v.duration) || second>=v.duration || v.readyState<(moving?3:2);
+      if(!jump && loading) return result("waiting");
       // The ad indicator can appear later than the first decoded frames.
       // QR loss releases transport ownership, not the identity of the video.
       if(contentSeconds || afterAd) {
@@ -153,9 +220,6 @@
         if(v.paused) return result(this.invoke("play")==="called"?"resume":"unavailable");
       }
       if(moving && v.paused) return result("paused");
-      if(moving && v.readyState<3) return result("waiting");
-      const error=second-at;
-      const magnitude=Math.abs(error);
       const direction=Math.sign(error);
       if(direction!==s.direction) { s.direction=direction; s.since=now; }
       const stable=now-s.since>=350;
@@ -169,12 +233,15 @@
         s.direction=0;
         return result("aligned");
       }
-      const coarse=magnitude>5 || !moving || stable;
+      const coarse=jump || !moving || stable;
       // Give a small miss more time before repeating a seek. In players
       // snapping to adjacent keyframes this reduces landing twice on one.
       const retryDelay=magnitude<1.7 ? 2000 : 1500;
+      // Allow one final request if the site ignored our last attempt
+      // during loading and has since made the destination available.
       const retry=s.attempts===0 || (moving && s.attempts===1 && sinceJump>=retryDelay) ||
-                  (magnitude>5 && sinceJump>=5000 && s.attempts<3);
+                  (jump && sinceJump>=5000 && s.attempts<3) ||
+                  (jump && s.attempts===3 && s.loading && !loading && sinceJump>=retryDelay);
       if(coarse && retry) {
         // A service may land before the requested keyframe. Allow one
         // measured follow-up while the error still exceeds one second.
@@ -183,13 +250,24 @@
         const miss=s.attempts && moving ? s.lastRequest+sinceJump/1000-at : 0;
         const bias=direction*Math.max(0,Math.min(direction*miss,magnitude));
         const lead=Math.abs(miss)<=5 ? clamp(bias*.85,-1.5,2.5) : 0;
-        const requested=clamp(second+lead,0,Math.max(0,v.duration-.05));
+        const end=contentSeconds || (v.duration>second ? v.duration : Infinity);
+        const requested=clamp(second+lead,0,Math.max(0,end-.05));
         const action=handlers.has("seekto")?"seekto":requested>=at?"seekforward":"seekbackward";
-        if(!handlers.has(action)) return result("unavailable");
+        const fallback=!handlers.has(action);
+        const content=fallback ? nicoContent() : null;
+        if(fallback && !content) return result("unavailable");
+        if(content && (content.readyState<1 || content.seeking || (moving && content.paused) ||
+           (v.video!==ms && v.video!==content))) return result("waiting");
         s.lastJump=now;
         s.lastRequest=requested;
+        s.loading=loading;
         ++s.attempts;
         s.direction=0;
+        if(content) {
+          try {content.currentTime=requested;}
+          catch {return result("threw",requested);}
+          return result("nico-seek",requested);
+        }
         return result(this.invoke(action,action==="seekto"?requested:Math.abs(requested-at)),requested);
       }
       return result(coarse?"cooldown":"measuring");
@@ -198,7 +276,7 @@
       return {
         active:[...handlers.keys()], seen:[...seen], outcome,
         clock:position ? {...position, age:(performance.now()-position.when)/1000} : null,
-        monitoring:ms.setActionHandler === setActionHandler
+        monitoring:ms?.setActionHandler === setActionHandler
       };
     },
     invoke(action, value) {
@@ -218,4 +296,4 @@
       return outcome;
     }
   })});
-})();
+})

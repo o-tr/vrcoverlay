@@ -92,12 +92,12 @@ test('bundled on-demand URLs agree across the client, native policy, and jobs AP
   const nicoSm = 'https://www.nicovideo.jp/watch/sm43887707';
   const nicoSo = 'https://www.nicovideo.jp/watch/so23335421';
   const abema = 'https://abema.tv/video/episode/90-2062_s1_p730';
-  const queryless = [netflix, nicoSm, nicoSo, abema];
   const supported = [
     netflix,
     'https://www.primevideo.com/detail/0HU8NSAWO6AEW0DH1RNPMTRGLP',
     'https://www.primevideo.com/-/ja/detail/0HU8NSAWO6AEW0DH1RNPMTRGLP',
     'https://www.amazon.co.jp/gp/video/detail/B0DMVRH48Q',
+    'https://www.amazon.co.jp/gp/video/detail/0EXAMPLE0123456789ABCDEF01',
     abema,
     nicoSm,
     nicoSo,
@@ -112,7 +112,10 @@ test('bundled on-demand URLs agree across the client, native policy, and jobs AP
     'https://live.nicovideo.jp/watch/lv345479724',
     'https://nico.ms/sm43887707',
     'https://www.nicovideo.jp/watch/sm43887707x',
-    ...supported.filter(url => !queryless.includes(url)).map(url => url + '?ref=share'),
+    'https://www.primevideo.com/detail/?autoplay=1',
+    'https://www.primevideo.com.example.org/detail/ab?autoplay=1',
+    'https://www.amazon.co.jp/gp/video/detail/B0DMVRH48Q/next?autoplay=1',
+    'https://www.amazon.co.jp/gp/video/storefront?autoplay=1',
     ...supported.flatMap(url => [url + '#fragment', url + '/', url + '?t=90#fragment']),
     'https://www.netflix.com.example.org/watch/81756595?ref=share',
     'https://www.netflix.com/watch/81756595/?ref=share',
@@ -151,17 +154,9 @@ test('bundled on-demand URLs agree across the client, native policy, and jobs AP
     }
   }
   assert.equal(lookedUp.length, supported.length, 'unsupported URLs never reach storage');
-  for (const url of supported.filter(value => !queryless.includes(value))) {
-    const before = lookedUp.length;
-    const trackedPrime = url + '?utm_source=fixture';
-    assert.equal(playbackUrl(trackedPrime, patterns), url);
-    assert.equal((await post({ url: trackedPrime })).status, 200);
-    assert.equal(playbackUrl(trackedPrime + '&resume=39', patterns), null);
-    assert.equal((await post({ url: trackedPrime + '&resume=39', seconds: 3 })).status, 400);
-    assert.equal(lookedUp.length, before + 1, 'unknown Prime parameters are not dropped or looked up');
-  }
-  for (const url of queryless) {
-    for (const suffix of ['?', '?start=94&ref=share&extra=fixture', '?signature=synthetic&token=fixture']) {
+  for (const url of supported) {
+    for (const suffix of ['?', '?start=94&ref=share&extra=fixture', '?signature=synthetic&token=fixture',
+                          '?autoplay=1', '?ref=share&autoplay=0&autoplay=1&resume=39']) {
       const input = url + suffix;
       assert.equal(playbackUrl(input, patterns), url, input);
       assert.equal(playbackUrl(input, ['https://example.org/watch/{digits}']), null);

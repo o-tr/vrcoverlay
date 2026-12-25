@@ -33,7 +33,7 @@ npm run dev
 
 ## URL の確認と作品情報
 
-作成画面と API は Netflix・ニコニコ動画・ABEMA の対応する視聴 URL からクエリをすべて取り除き、ほかのサービスでは `utm_source`・`gclid`・`fbclid` など既知の計測用パラメーターだけを除去します。フラグメントは受け付けません。許可リストに合わない URL は配信元や S3 に問い合わせません。
+作成画面と API は Netflix・Prime Video・ニコニコ動画・ABEMA の対応する視聴 URL からクエリをすべて取り除き、ほかのサービスでは `utm_source`・`gclid`・`fbclid` など既知の計測用パラメーターだけを除去します。Prime Video の QR とキャッシュキーにはクエリなしの作品 URL を使い、視聴アプリがページを開くときに `?autoplay=1` を付けます。フラグメントは受け付けません。許可リストに合わない URL は配信元や S3 に問い合わせません。
 
 - URL 入力時は `POST /api/lookup` に JSON で `{"url":"https://www.nicovideo.jp/watch/sm9"}` を送ります。照会だけで生成は始まりません。作成済みなら `state: "ready"` と `movieUrl`、作成中なら現在の進捗と `key` を返します。未作成なら `state: "missing"` と `title`、`seconds` を返します。取得できない項目は `null` です。
 - 作成済みの場合は QR 動画の URL を先に表示します。`seconds` は保存済み WebM の長さです。配信元の情報がキャッシュにあれば `title` と `contentSeconds` を返します。`fetchMetadata: true` の場合は同じ JSON を `POST /api/metadata` に送り、タイトルと本編の秒数を追加で表示できます。この照会が失敗しても動画 URL は使えます。

@@ -3,18 +3,18 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 
-const script=readFileSync(new URL('./media-session.js',import.meta.url),'utf8');
+const script=readFileSync(new URL('../playback/media-session.js',import.meta.url),'utf8');
 
 // Discrete-time transport with a video position the controller can only read.
 // Both the wall clock and any imprecision of the registered seek are explicit.
-function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
+function fixture({initial=20,delay=0,land=t=>t,canAdjust=true,url,site='standard',noSession=false,localStorage}={}) {
   let now=0,at=initial,rate=1,pending=null;
   const seeks=[],control=[],rates=[],labels=[];
   class MediaSession { setActionHandler(){} setPositionState(){} }
   const ms=new MediaSession();
   const video={
     duration:9000,clientWidth:1280,clientHeight:720,readyState:4,paused:false,ended:false,seeking:false,
-    get currentTime(){return at},
+    get currentTime(){return at},getClientRects:()=>[{}],
     get playbackRate(){return rate},
     set playbackRate(value){
       if(!canAdjust) throw Error('Unsupported');
@@ -23,13 +23,17 @@ function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
     }
   };
   const events=new Map();
-  const win={addEventListener:(name,fn)=>events.set(name,fn)};
+  const location=url && new URL(url);
+  const videos=[video],content=[];
+  const document={querySelectorAll:selector=>selector==='video'?videos:
+    selector==='video[data-name="video-content"]'?content:labels};
+  const win={addEventListener:(name,fn)=>events.set(name,fn),location,localStorage,innerWidth:1280,innerHeight:720};
   win.top=win;
-  const env={window:win,navigator:{mediaSession:ms},MediaSession,
-    performance:{now:()=>now},Date:{now:()=>100000+now},
-    document:{querySelectorAll:selector=>selector==='video'?[video]:labels}};
-  runInNewContext(script,env);
-  const api=win.__vrcMediaTrial;
+  const env={window:win,navigator:noSession?{}:{mediaSession:ms},MediaSession,
+    performance:{now:()=>now},Date:{now:()=>100000+now},document};
+  const install=runInNewContext(script,env);
+  install(site);
+  const api=win.__vrcPlayback;
   ms.setActionHandler('seekto',({seekTime})=>{
     seeks.push(seekTime);
     pending={time:now+delay,position:land(seekTime,seeks.length)};
@@ -66,8 +70,157 @@ function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
       childElementCount:0,getClientRects:()=>[{}],checkVisibility:()=>visible});
   }
   const emit=(name,target=video)=>events.get(name)?.({target});
-  return {api,ms,video,run,advance,seeks,rates,control,label,emit};
+  return {api,ms,video,run,advance,seeks,rates,control,label,emit,location,document,videos,content};
 }
+
+function nicoFixture(options={}) {
+  const p=fixture({url:'https://www.nicovideo.jp/watch/sm123',site:'nico',...options});
+  p.ms.setActionHandler('seekto',null);
+  p.content.push(p.video);
+  const read=Object.getOwnPropertyDescriptor(p.video,'currentTime').get;
+  p.writes=[];
+  Object.defineProperty(p.video,'currentTime',{get:read,set:value=>p.writes.push(value)});
+  p.video.closest=selector=>selector==='.PlayerPresenter'?{
+    querySelector:s=>s==='button[aria-label="全画面表示する"]'?p.button:
+      s==='button[aria-label="全画面表示を終了"]'?p.exitButton:null
+  }:null;
+  return p;
+}
+
+test('Nico seeks the feature only when no applicable Media Session action exists',()=>{
+  const p=nicoFixture();
+  p.ms.setActionHandler('seekto',({seekTime})=>p.seeks.push(seekTime));
+  p.ms.setActionHandler('seekforward',({seekOffset})=>p.seeks.push(seekOffset));
+  assert.equal(p.api.align(1800,'running')[0],'called');
+  p.ms.setActionHandler('seekto',null);
+  assert.equal(p.api.align(500,'running')[0],'called');
+  assert.deepEqual(p.seeks,[1800,480]);
+  assert.deepEqual(p.writes,[]);
+  assert.equal(p.api.align(12,'running')[0],'nico-seek');
+  assert.deepEqual(p.writes,[12]);
+  p.ms.setActionHandler('seekto',()=>{throw Error('site refused')});
+  assert.equal(p.api.align(1800,'running')[0],'threw');
+  assert.deepEqual(p.writes,[12]);
+});
+
+test('Nico can jump past unbuffered content without Media Session and respects manual settings',()=>{
+  const p=nicoFixture({url:'https://www.nicovideo.jp/watch/so123',noSession:true});
+  assert.equal(p.api.align(21,'running')[0],'aligned');
+  p.video.paused=true;
+  assert.equal(p.api.align(1800,'running')[0],'paused');
+  p.video.paused=false;
+  p.video.playbackRate=1.25;
+  assert.equal(p.api.align(1800,'running')[0],'manual-rate');
+  p.video.playbackRate=1;
+  p.video.readyState=1;
+  p.video.duration=25;
+  assert.equal(p.api.align(1800,'running')[0],'nico-seek');
+  assert.equal(p.api.align(1800,'running')[0],'settling');
+  assert.deepEqual(p.writes,[1800]);
+});
+
+test('Nico refuses hidden, ambiguous, mismatched, ad and off-site players',()=>{
+  for(const change of [
+    p=>{p.content.length=0},
+    p=>p.content.push({...p.video}),
+    p=>{p.video.checkVisibility=()=>false},
+    p=>{p.video.paused=true;p.videos.push({...p.video,paused:false})},
+    p=>p.label('広告'),
+    p=>{p.location.pathname='/watch/sm999'}
+  ]) {
+    const p=nicoFixture();
+    p.button={click:()=>assert.fail('unexpected fullscreen')};
+    change(p);
+    p.api.align(1800);
+    assert.deepEqual(p.writes,[]);
+    assert.equal(p.api.preparePlayer(),'wait');
+  }
+  for(const url of ['https://www.nicovideo.jp.example/watch/sm123',
+    'https://www.nicovideo.jp/watch/sm1a','https://www.nicovideo.jp/watch/sm123?custom=1',
+    'https://www.netflix.com/watch/123']) {
+    const p=nicoFixture({url,site:'standard'});
+    assert.equal(p.api.align(1800,'running')[0],'unavailable');
+    assert.equal(p.api.preparePlayer('nico'),'done');
+    assert.deepEqual(p.writes,[]);
+  }
+});
+
+test('Nico requests the player fullscreen control, preserving comments and existing fullscreen',()=>{
+  const p=nicoFixture();
+  assert.equal(p.api.preparePlayer(),'wait');
+  let clicks=0;
+  p.button={click:()=>++clicks,disabled:true};
+  assert.equal(p.api.preparePlayer(),'wait');
+  p.button.disabled=false;
+  assert.equal(p.api.preparePlayer(),'fullscreen');
+  p.exitButton={};
+  assert.equal(p.api.preparePlayer(),'done');
+  p.exitButton=null;
+  p.document.fullscreenElement={};
+  assert.equal(p.api.preparePlayer(),'done');
+  assert.equal(clicks,1);
+});
+
+test('Nico sets browser mode at document start and preserves all other preferences and metadata',()=>{
+  let stored=null;
+  const keys=[];
+  const localStorage={
+    getItem:key=>{keys.push(['read',key]);return stored},
+    setItem:(key,value)=>{keys.push(['write',key]);stored=value}
+  };
+  nicoFixture({localStorage});
+  assert.deepEqual(keys,[['read','nvpc:watch'],['write','nvpc:watch']]);
+  assert.deepEqual(JSON.parse(stored),{data:{fullscreenSize:{data:'browser',meta:{}}}});
+  const settings={data:{
+    isCommentListExpanded:{data:false,meta:{expire:123456789}},
+    fullscreenSize:{data:'monitor',meta:{existing:true}},
+    commentListReverse:{data:true,meta:{}}
+  },version:1};
+  stored=JSON.stringify(settings);
+  nicoFixture({localStorage});
+  settings.data.fullscreenSize.data='browser';
+  assert.deepEqual(JSON.parse(stored),settings);
+  keys.length=0;
+  nicoFixture({localStorage});
+  assert.deepEqual(keys,[['read','nvpc:watch']]);
+  keys.length=0;
+  for(const url of ['https://www.nicovideo.jp/my/','https://account.nicovideo.jp/login',
+                    'https://www.amazon.co.jp/gp/video/detail/abc','https://www.nicovideo.jp.example/watch/sm1'])
+    fixture({localStorage,url});
+  assert.deepEqual(keys,[]);
+  for(const raw of ['{','null','[]','{"data":[]}','{"data":{"fullscreenSize":true}}']) {
+    stored=raw;
+    const p=nicoFixture({localStorage});
+    assert.equal(stored,raw);
+    assert.equal(p.api.align(1800,'running')[0],'nico-seek');
+  }
+  assert.ok(nicoFixture({localStorage:{getItem(){throw Error('unavailable')}}}).api);
+});
+
+test('Prime requests a shortcut only for a single muted, playing feature with safe focus',()=>{
+  const p=fixture({url:'https://www.amazon.co.jp/gp/video/detail/abc?autoplay=1',site:'prime'});
+  const prepare=()=>p.api.preparePlayer();
+  p.video.muted=false;
+  assert.equal(prepare(),'done');
+  p.video.muted=true;
+  p.video.paused=true;
+  assert.equal(prepare(),'wait');
+  p.video.paused=false;
+  p.video.clientWidth=240;
+  assert.equal(prepare(),'wait');
+  p.video.clientWidth=1280;
+  p.label('広告');
+  assert.equal(prepare(),'wait');
+  p.label('');
+  p.videos.push({...p.video});
+  assert.equal(prepare(),'wait');
+  p.videos.pop();
+  p.document.activeElement={matches:selector=>selector.includes('input')};
+  assert.equal(prepare(),'wait');
+  p.document.activeElement=null;
+  assert.equal(prepare(),'unmute');
+  assert.equal(p.video.muted,true);
+});
 
 test('the published Media Session clock wins without inspecting the video',()=>{
   const p=fixture({initial:128});
@@ -273,7 +426,66 @@ test('a refined QR timestamp is not counted twice as a seek error',()=>{
   assert.ok(Math.abs(p.seeks[1]-retry.target)<.01);
   assert.ok(Math.abs(rows.at(-1).error)<.01);
 });
-test('manual speed, manual pause, buffering and rate refusal are respected',()=>{
+test('a distant QR requests its exact time before the site loads the target segment',()=>{
+  for(const [initial,duration,readyState,target] of [
+    [232.93,898.689,4,5199.0855], [274.23,300,2,7592.078],
+    [20,9000,1,1820], [20,NaN,1,1820], [20,Infinity,2,1820], [1820,9000,2,20]
+  ]) {
+    const p=fixture({initial,delay:2400});
+    Object.assign(p.video,{duration,readyState});
+    assert.equal(p.api.align(target,'running')[0],'called');
+    assert.deepEqual(p.seeks,[target]);
+    p.advance(2000);
+    assert.equal(p.api.align(target+2,'running')[0],'waiting');
+    assert.deepEqual(p.seeks,[target]);
+    p.advance(400);
+    Object.assign(p.video,{duration:9000,readyState:4});
+    assert.equal(p.api.align(target,'running')[0],'aligned');
+    assert.deepEqual(p.rates,[]);
+  }
+});
+test('a provisional duration does not clip published or relative Media Session jumps',()=>{
+  const p=fixture();
+  p.ms.playbackState='playing';
+  p.ms.setPositionState({duration:300,position:100});
+  p.ms.setActionHandler('seekto',null);
+  p.ms.setActionHandler('seekforward',e=>p.seeks.push(e.seekOffset));
+  assert.equal(p.api.align(1900,'running')[0],'called');
+  assert.deepEqual(p.seeks,[1800]);
+  p.ms.setPositionState({duration:Infinity,position:200});
+  Object.defineProperty(p.video,'currentTime',{get(){throw Error('unnecessary DOM clock read')}});
+  assert.equal(p.api.align(3800,'running')[0],'called');
+  assert.deepEqual(p.seeks,[1800,3600]);
+});
+test('an unbuffered jump still respects ads, known feature length, stale commands and retry limits',()=>{
+  const p=fixture();
+  p.video.readyState=1;
+  p.video.duration=300;
+  p.ms.setActionHandler('seekto',e=>p.seeks.push(e.seekTime));
+  assert.equal(p.api.align(1800,'running',0,9000)[0],'content');
+  assert.equal(p.api.align(1800,'running',99000)[0],'waiting');
+  p.label('広告');
+  assert.equal(p.api.align(1800,'running')[0],'ad');
+  p.label('');
+  assert.equal(p.api.align(1800,'running')[0],'content');
+  p.advance(2000);
+  assert.deepEqual(p.seeks,[]);
+  p.run(1800,30);
+  assert.equal(p.seeks.length,3);
+  assert.equal(p.seeks[0],1800);
+  p.video.duration=9000;
+  assert.equal(p.api.align(9100,'running',0,9000)[0],'waiting');
+  assert.equal(p.seeks.length,3);
+  p.video.readyState=4;
+  p.run(1830,30);
+  assert.equal(p.seeks[3],1830);
+  p.video.readyState=1;
+  p.run(1860,10);
+  p.video.readyState=4;
+  p.run(1870,10);
+  assert.equal(p.seeks.length,4);
+});
+test('manual speed, manual pause, small corrections while buffering and rate refusal are respected',()=>{
   const p=fixture({initial:10});
   p.video.playbackRate=1.25;
   p.run(20,3);
@@ -284,9 +496,9 @@ test('manual speed, manual pause, buffering and rate refusal are respected',()=>
   assert.equal(p.video.paused,true);
   p.video.paused=false;
   p.video.readyState=1;
-  p.run(30,3);
+  p.run(11,2);
   p.video.readyState=2;
-  p.run(33,3);
+  p.run(13,2);
   assert.deepEqual(p.seeks,[]);
   assert.deepEqual(p.control,[]);
   const blocked=fixture({canAdjust:false});

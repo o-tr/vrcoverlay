@@ -7,6 +7,43 @@ void require(bool ok,const char* message) {
     if(!ok) throw std::runtime_error(message);
 }
 
+void netflixPostplay() {
+    const std::wstring title=L"https://www.netflix.com/watch/123";
+    PlaybackNavigation route(title);
+    require(route.starting(title,1),"Netflix title rejected");
+    route.completed(1,true,title,100);
+    const auto revision=route.playerRevision();
+    route.reportPlayback(revision,8999,L"called");
+    require(!route.rewindPostplay(20),"Reopened during a normal seek");
+    // The prompt can first be observed in the response to a rewind.
+    route.reportPlayback(revision,20,L"postplay");
+    require(!route.rewindPostplay(8998) && !route.rewindPostplay(-1),"Jitter or a missing QR caused a reload");
+    require(route.rewindPostplay(20) && route.entry==title,
+            "Did not reopen the original title");
+    route.reportPlayback(revision,8999,L"postplay");
+    require(!route.rewindPostplay(10),"Postplay reload loop");
+    require(route.starting(title,2),"Could not return to title");
+    route.completed(2,true,title,200);
+    const auto current=route.playerRevision();
+    route.reportPlayback(current,21,L"ad");
+    require(!route.rewindPostplay(1),"Ad took over playback");
+    route.reportPlayback(current,22,L"aligned");
+    route.reportPlayback(revision,8999,L"postplay");
+    require(!route.rewindPostplay(2),"Stale postplay callback accepted");
+    route.reportPlayback(current,8999,L"postplay");
+    route.clearPostplay();
+    route.reportPlayback(current,8999,L"postplay");
+    require(!route.rewindPostplay(10),"Reopened after a manual operation");
+    route.reportPlayback(route.playerRevision(),8999,L"postplay");
+    route.changed(L"https://www.netflix.com/watch/456?next=1",300);
+    require(route.rewindPostplay(500) && route.entry==title,"Autoplay lost the QR title");
+    route.changed(title,400);
+    route.reportPlayback(route.playerRevision(),500,L"aligned");
+    route.reportPlayback(route.playerRevision(),8999,L"postplay");
+    route.changed(L"https://www.netflix.com/login",500);
+    require(route.signingIn() && !route.rewindPostplay(10),"Interrupted login");
+}
+
 void playbackRedirects() {
     using Action=PlaybackNavigation::Action;
     for(const auto page:{L"https://www.primevideo.com/detail/abc_1-2",
@@ -35,6 +72,8 @@ void playbackRedirects() {
     const auto episode=L"https://abema.tv/video/episode/12-34_s1_p5";
     PlaybackNavigation abema(episode);
     require(abema.site==PlaybackSite::abema && abema.entry==episode,"ABEMA episode route changed");
+    PlaybackNavigation netflix(L"https://www.netflix.com/watch/123");
+    require(netflix.site==PlaybackSite::netflix && netflix.entry==netflix.original,"Netflix watch route changed");
     for(auto page:{L"https://www.amazon.co.jp.example/gp/video/detail/abc",
                    L"https://www.primevideo.com/detail/abc/extra",L"https://www.amazon.co.jp/ap/signin",
                    L"https://www.primevideo.com/detail/abc?custom=1",L"https://www.nicovideo.jp/watch/sm",
@@ -42,7 +81,9 @@ void playbackRedirects() {
                    L"https://www.nicovideo.jp/watch/sm1extra",L"https://www.nicovideo.jp.example/watch/so1",
                    L"https://abema.tv/video/episode/",L"https://abema.tv/video/episode/x?custom=1",
                    L"https://abema.tv/video/title/12-34",L"https://abema.tv/now-on-air/example",
-                   L"https://abema.tv.example/video/episode/x",L"https://www.netflix.com/watch/123"}) {
+                   L"https://abema.tv.example/video/episode/x",L"https://www.netflix.com/watch/123a",
+                   L"https://www.netflix.com/watch/",L"https://www.netflix.com/title/123",
+                   L"https://www.netflix.com/watch/123?other=1",L"https://www.netflix.com.example/watch/123"}) {
         PlaybackNavigation route(page);
         require(route.site==PlaybackSite::standard && route.entry==page,"Unexpected site-specific control");
     }
@@ -186,6 +227,7 @@ void playbackRedirects() {
 int wmain(int argc,wchar_t** argv) try {
     if(argc!=2) return 2;
     playbackRedirects();
+    netflixPostplay();
     const auto policy=anchor::UrlPolicy::load(argv[1]);
     Preview preview;
     preview.create(L"Preview test",&policy);

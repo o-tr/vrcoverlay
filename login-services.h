@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <string_view>
 
-enum class PlaybackSite { standard, prime, nico, abema };
+enum class PlaybackSite { standard, prime, nico, abema, netflix };
 
 struct LoginService {
     const wchar_t* label;
@@ -21,7 +21,8 @@ struct LoginService {
     PlaybackSite controlsFor(std::wstring_view url) const {
         if(controls==PlaybackSite::standard || !owns(url)) return PlaybackSite::standard;
         const auto path=url.substr(playbackRoot.size());
-        const auto alphabet=controls==PlaybackSite::nico ? L"0123456789" :
+        const bool numeric=controls==PlaybackSite::nico || controls==PlaybackSite::netflix;
+        const auto alphabet=numeric ? L"0123456789" :
             L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
         for(auto prefix:{watchPath,alternatePath}) {
             if(!prefix.empty() && path.starts_with(prefix) && path.size()>prefix.size() &&
@@ -51,7 +52,7 @@ struct LoginService {
 };
 
 inline constexpr LoginService loginServices[]{
-    {L"Netflix","https://www.netflix.com/",L"https://www.netflix.com/login"},
+    {L"Netflix","https://www.netflix.com/",L"https://www.netflix.com/login",PlaybackSite::netflix,L"watch/"},
     {L"Prime Video","https://www.primevideo.com/",L"https://www.primevideo.com/-/ja/",
         PlaybackSite::prime,L"detail/",L"-/ja/detail/"},
     {L"Amazon.co.jp","https://www.amazon.co.jp/",L"https://www.amazon.co.jp/gp/video/storefront/",

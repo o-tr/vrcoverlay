@@ -206,6 +206,24 @@ void urlLengths() {
 }
 
 void playbackClock() {
+    PlaybackClock stopped;
+    stopped.read(11,1900);
+    stopped.read(12,2000);
+    stopped.read(12,3000);
+    const auto late=stopped.target(3200);
+    require(late.motion!=Motion::paused,"missing observations counted as a pause");
+    require(late.seconds>13 && late.freshQr()==12,"fractional prediction became a new QR");
+    stopped.read(12,3249);
+    require(stopped.target(3249).motion!=Motion::paused,"normal tick jitter counted as a pause");
+    stopped.read(12,3250);
+    require(stopped.target(3250).motion==Motion::paused &&
+            stopped.target(3250).freshQr()==late.freshQr(),"frozen QR did not pause in place");
+    require(stopped.target(3900).freshQr()<0,"stale pause counted as a fresh marker");
+    stopped.read(13,3400);
+    require(stopped.target(3400).motion==Motion::running,"next fresh tick did not resume playback");
+    require(stopped.target(8000).motion==Motion::coast && stopped.target(8000).freshQr()<0,
+            "no fresh QR after resume counted as a pause");
+
     PlaybackClock c;
     require(c.target(5000).seconds==-1,"time without QR");
     c.read(435,5000);

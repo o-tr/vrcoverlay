@@ -60,6 +60,9 @@
 
   const clamp=(x,min,max)=>Math.max(min,Math.min(max,x));
   const sameRate=(a,b)=>Math.abs(a-b)<.001;
+  const displayed=e=>e.getClientRects().length>0 &&
+    (!e.checkVisibility || e.checkVisibility({opacityProperty:true,visibilityProperty:true}));
+  const visible=v=>v.clientWidth>0 && v.clientHeight>0 && displayed(v);
   // A player may keep the feature's duration while it displays an ad counter.
   // Only test short visible labels. Never send page text to the host.
   function adVisible() {
@@ -68,32 +71,82 @@
       const name=e.getAttribute('aria-label');
       const text=e.childElementCount===0 ? e.textContent?.trim() : '';
       if(!(name && name.length<65 && label.test(name.trim()) || text && text.length<65 && label.test(text))) continue;
-      if(e.getClientRects().length && (!e.checkVisibility || e.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return true;
+      if(displayed(e)) return true;
     }
     return false;
   }
-  const visible=v=>v.clientWidth>0 && v.clientHeight>0 && v.getClientRects().length>0 &&
-    (!v.checkVisibility || v.checkVisibility({opacityProperty:true,visibilityProperty:true}));
-  function nicoContent() {
-    if(site!=="nico" || !onWatchPage()) return null;
-    // Ads can have their own playing element alongside the paused feature.
-    // Never fall back to a generic video selector for a write.
-    const videos=[...document.querySelectorAll('video[data-name="video-content"]')]
-      .filter(v=>!v.error && !v.ended && visible(v));
-    if(videos.length!==1) return null;
-    const content=videos[0];
-    if(content.paused && [...document.querySelectorAll('video')].some(
-      v=>v!==content && !v.paused && !v.ended && visible(v))) return null;
-    return content;
+  // Netflix can keep the watch URL and replace the feature with a
+  // recommendation preview, including the Media Session action target.
+  let netflixLength=0, postplay=false;
+  function netflixPostplay(v) {
+    const prompt=document.querySelectorAll(
+      '[data-uia*="postplay" i],[class*="postplay" i],[data-uia*="post-play" i],[class*="post-play" i]');
+    if([...prompt].some(displayed) || v?.ended) postplay=true;
+    else if(v && !v.error && v.readyState>=1 && Number.isFinite(v.duration) && v.duration>0) {
+      // A preview can outlive the prompt. Only the original title can
+      // release the hold without a fresh document.
+      if(postplay && !v.paused && !v.seeking && Math.abs(v.duration-netflixLength)<=2) postplay=false;
+      if(!postplay) netflixLength=v.duration;
+    }
+    return postplay;
   }
-  // Only accept a single playing video inside the actual feature player.
+  function singleNicoVideo() {
+    const videos=document.querySelectorAll('video[data-name="video-content"]');
+    const v=videos[0];
+    return videos.length===1 && !v.error && !v.ended ? v : null;
+  }
+  const playingAlongside=v=>v?.paused && [...document.querySelectorAll('video')].some(
+    other=>other!==v && !other.paused && !other.ended && visible(other));
+  // The fullscreen control belongs to the player, even while a separate
+  // preroll is playing. Never use this more permissive check for seeking.
+  let readyButton=null, expandedSince=null, fullscreenAttempts=0, retryAt=0;
+  function prepareNicoFullscreen() {
+    if(document.fullscreenElement) return "done";
+    const v=singleNicoVideo();
+    const panel=v?.closest(".PlayerPresenter");
+    if(!panel || !visible(panel)) {
+      readyButton=expandedSince=null;
+      return "wait";
+    }
+    const now=performance.now();
+    const {left,top,width,height}=panel.getBoundingClientRect();
+    const fillsView=Math.abs(left)<=4 && Math.abs(top)<=4 &&
+      Math.abs(width-window.innerWidth)<=8 && Math.abs(height-window.innerHeight)<=8;
+    const exit=panel.querySelector('button[aria-label="全画面表示を終了"]');
+    const ad=playingAlongside(v) || adVisible();
+    // The button can change before layout settles. Keep watching through
+    // the ad-to-feature transition in case the site rebuilds the player.
+    if(fillsView && exit && !ad && v.readyState>=1 && visible(v)) {
+      expandedSince??=now;
+      return now-expandedSince>=1000 ? "fullscreen" : "wait";
+    }
+    expandedSince=null;
+    const button=panel.querySelector('button[aria-label="全画面表示する"]');
+    if(exit || fillsView || !button || button.disabled || button.form ||
+       (!ad && (v.readyState<1 || !visible(v)))) {
+      readyButton=null;
+      return "wait";
+    }
+    // Wait for two consecutive host polls with the same enabled control.
+    // Leave one attempt for the feature if the preroll ignored our clicks.
+    if(fullscreenAttempts>=3) return now<retryAt ? "wait" : "done";
+    if(readyButton!==button) {readyButton=button;return "wait";}
+    if(now<retryAt || (ad && fullscreenAttempts>=2)) return "wait";
+    readyButton=null;
+    fullscreenAttempts++;
+    retryAt=now+2000;
+    button.click();
+    return "wait";
+  }
+  // Only accept a single playing video inside the actual feature player,
+  // or the exact video we paused when checking whether it can resume.
   // Trailers on the detail page, the mini-player and hidden preloads cannot
   // be selected for a write just because they have the largest layout.
-  function streamingContent() {
+  function streamingContent(held=null) {
     if((site!=="prime" && site!=="abema") || !onWatchPage()) return null;
     let content=null;
     for(const v of document.querySelectorAll("video")) {
-      if(v.ended || v.paused || !visible(v)) continue;
+      if(v.ended || (v.paused && v!==held) || !visible(v)) continue;
       if(content || v.error || v.seeking || v.readyState<1 ||
          v.clientWidth<window.innerWidth/2 || v.clientHeight<window.innerHeight/2) return null;
       const box=v.getBoundingClientRect();
@@ -134,17 +187,7 @@
       b.click();
       return "wait";
     }
-    if(site==="nico") {
-      if(document.fullscreenElement) return "done";
-      const v=nicoContent();
-      if(!v || v.readyState<1 || adVisible()) return "wait";
-      const presenter=v.closest(".PlayerPresenter");
-      if(presenter?.querySelector('button[aria-label="全画面表示を終了"]')) return "done";
-      const button=presenter?.querySelector('button[aria-label="全画面表示する"]');
-      if(!button || button.disabled) return "wait";
-      button.click();
-      return "fullscreen";
-    }
+    if(site==="nico") return prepareNicoFullscreen();
     if(site!=="prime") return "done";
     const content=streamingContent();
     if(!content || content.readyState<2 || adVisible()) return "wait";
@@ -163,15 +206,16 @@
   }
   window.addEventListener("pagehide",resetMedia);
   for(const event of ["loadstart","emptied"]) window.addEventListener(event,e=>{
-    if(e.target===candidate?.video || e.target===sync?.video || e.target===pausedMedia ||
-       (ms && (sync?.video===ms || candidate?.video===ms || pausedMedia===ms)))
+    if(e.target===candidate?.video || e.target===sync?.video || e.target===pausedMedia?.video ||
+       e.target===pausedMedia?.element ||
+       (ms && (sync?.video===ms || candidate?.video===ms || pausedMedia?.video===ms)))
       resetMedia();
   },true);
   // Read each candidate's layout at most once. The common single-video
   // page needs no layout reads to select a clock at all.
   function largestVideo() {
     const videos=document.querySelectorAll("video");
-    if(videos.length===1) return videos[0].ended ? null : videos[0];
+    if(videos.length===1) return videos[0].ended && site!=="netflix" ? null : videos[0];
     let best=null,area=-1;
     for(const video of videos) {
       if(video.ended) continue;
@@ -187,29 +231,91 @@
     const published=position && position.duration>0;
     let paused=state==="paused"?true:state==="playing"?false:null;
     let video,content;
+    if(site==="nico" && onWatchPage()) {
+      // The ad label can disappear before the preroll stops. Don't send
+      // transport commands through either Media Session or the video.
+      const feature=singleNicoVideo();
+      if(playingAlongside(feature)) return {ad:true};
+      content=feature && visible(feature) ? feature : null;
+    }
     if(!published || paused===null) {
-      if(site==="nico") content=nicoContent();
       video=content ?? largestVideo();
       if(!video) return null;
-      paused??=video.paused;
+      paused=video.paused;
     }
     if(published) {
       // A site can change playbackState without publishing a new position.
-      // Freeze the last running clock and exclude paused time on resume.
-      const age=position.paused?0:Math.max(0,now-position.when)/1000;
+      // If the site missed a local pause, freeze our estimate at the request
+      // time even when the next QR arrives several seconds later.
+      const held=pausedMedia?.video===ms && pausedMedia.element;
+      if(held) paused=held.paused;
+      const until=paused && held ? pausedMedia.when : now;
+      const age=position.paused?0:Math.max(0,until-position.when)/1000;
       const at=clamp(position.position+position.rate*age,0,position.duration);
       if(position.paused!==paused) position={...position,position:at,paused,when:now};
       return {video:ms,content,currentTime:at,duration:position.duration,playbackRate:position.rate,
               paused,readyState:4};
     }
     return {video,content,currentTime:video.currentTime,duration:video.duration,playbackRate:video.playbackRate,
-            paused,readyState:video.readyState,seeking:video.seeking,error:video.error};
+            paused,readyState:video.readyState,seeking:video.seeking,error:video.error,ended:video.ended};
   }
   function newSync(video) {
     release();
-    if(pausedMedia!==video) pausedMedia=null;
+    if(pausedMedia?.video!==video) pausedMedia=null;
     return sync={video,
       lastGoal:null, tick:0, lastJump:-Infinity, lastRequest:0, attempts:0, loading:false, direction:0, since:0};
+  }
+  // A published clock and the site's feature must refer to the same media.
+  function matchesClock(v,content) {
+    if(content.readyState<1 || content.seeking || !sameRate(content.playbackRate,1)) return false;
+    if(v.video!==ms) return v.video===content;
+    return Number.isFinite(content.duration) && Math.abs(content.duration-v.duration)<=2 &&
+      Math.abs(content.currentTime-v.currentTime)<=1;
+  }
+  function syncPause(api,s,v,motion,now) {
+    const stop=motion==="paused";
+    if(!stop && motion!=="running") return;
+    if(!stop && !pausedMedia) {s.command=null;return;}
+    const held=pausedMedia?.element;
+    if((held?.paused ?? v.paused)===stop) {
+      if(stop && !pausedMedia) return "paused";
+      if(!stop) pausedMedia=null;
+      s.command=null;
+      return;
+    }
+    const action=stop?"pause":"play";
+    let element=held;
+    // Verify a way to resume before stopping. Only the three approved
+    // services may use HTML media controls, never a generic video.
+    if(held || !handlers.has(action) || (stop && !handlers.has("play"))) {
+      if(!stop && !held) return "unavailable";
+      element=site==="nico" ? v.content : streamingContent(held);
+      if(!element || (held && held!==element) || !matchesClock(v,element) ||
+         element.paused===stop || typeof element.pause!=="function" || typeof element.play!=="function")
+        return "unavailable";
+    }
+    // A successful dispatch does not imply that playback actually changed.
+    // Recheck on subsequent QR observations and bound ignored requests.
+    if(s.command?.action!==action) s.command={action,attempts:0,next:0};
+    if(now<s.command.next) return "settling";
+    if(s.command.attempts>=3) {
+      // An ignored pause did not give us ownership of a future manual one.
+      if(stop) pausedMedia=null;
+      return "unavailable";
+    }
+    s.command.next=now+1000;
+    ++s.command.attempts;
+    if(handlers.has(action)) {
+      if(api.invoke(action)!=="called") return "unavailable";
+    } else {
+      try {
+        if(stop) element.pause();
+        else Promise.resolve(element.play()).catch(()=>{});
+      } catch {return "threw";}
+    }
+    if(stop) pausedMedia={video:v.video,element,when:now};
+    else if(element ? !element.paused : v.video!==ms && !v.video.paused) pausedMedia=null;
+    return stop?"pause":"resume";
   }
 
   Object.defineProperty(window,"__vrcPlayback", {value:Object.freeze({
@@ -226,7 +332,11 @@
       const result=(status,request=null)=>[status,at,v?.playbackRate ?? null,request,second];
       // A preroll may have an advancing clock, working play/pause handlers
       // and the exact same URL as the feature. Its time is not QR drift.
-      const ad=v && adVisible();
+      const ad=v?.ad || ((v || site==="netflix") && adVisible());
+      if(site==="netflix" && onWatchPage() && !ad && netflixPostplay(v)) {
+        release(true);
+        return ["postplay",null,null,null,second];
+      }
       if(ad || (contentSeconds && (!v || !Number.isFinite(v.duration) ||
           Math.abs(v.duration-contentSeconds)>2 || v.error))) {
         if(ad) afterAd=true;
@@ -244,10 +354,11 @@
       // Seeking via its handler is what requests the distant segment. Keep
       // the readiness checks for small corrections during a buffer stall.
       const loading=!Number.isFinite(v.duration) || second>=v.duration || v.readyState<(moving?3:2);
-      if(!jump && loading) return result("waiting");
+      if(!jump && loading && motion!=="paused" && !(motion==="running" && pausedMedia))
+        return result("waiting");
       // The ad indicator can appear later than the first decoded frames.
       // QR loss releases transport ownership, not the identity of the video.
-      if(contentSeconds || afterAd || site==="prime" || site==="abema") {
+      if(contentSeconds || afterAd || site==="prime" || site==="abema" || site==="netflix") {
         if(candidate?.video!==v.video) candidate={video:v.video,since:now};
         if(now-candidate.since<2000) return ["content",null,null,null,second];
         afterAd=false;
@@ -265,16 +376,10 @@
       if(!sameRate(v.playbackRate,1)) return result("manual-rate");
       // Pause only after several fresh identical QRs. Never auto-resume a
       // manually paused video or infer a pause from loss of the QR clock.
-      if(motion==="paused" && !v.paused) {
-        if(!handlers.has("pause") || !handlers.has("play")) return result("unavailable");
-        if(!pausedMedia && this.invoke("pause")==="called") pausedMedia=v.video;
-        return result(pausedMedia?"pause":"unavailable");
-      }
-      if(motion==="running" && pausedMedia===v.video) {
-        pausedMedia=null;
-        if(v.paused) return result(this.invoke("play")==="called"?"resume":"unavailable");
-      }
+      const transport=syncPause(this,s,v,motion,now);
+      if(transport) return result(transport);
       if(moving && v.paused) return result("paused");
+      if(!jump && loading) return result("waiting");
       const direction=Math.sign(error);
       if(direction!==s.direction) { s.direction=direction; s.since=now; }
       const stable=now-s.since>=350;
@@ -286,7 +391,7 @@
         // Do not rearm retries on jitter around the one-second boundary.
         if(magnitude<=.5) s.attempts=0;
         s.direction=0;
-        return result("aligned");
+        return result(motion==="paused" && pausedMedia?"paused":"aligned");
       }
       const coarse=jump || !moving || stable;
       // Give a small miss more time before repeating a seek. In players
@@ -311,16 +416,12 @@
         const fallback=!handlers.has(action);
         let content=null;
         if(fallback) {
-          if(site==="nico") content=v.content===undefined ? nicoContent() : v.content;
-          else content=streamingContent();
+          if(site==="nico") content=v.content;
+          else content=streamingContent(pausedMedia?.element);
         }
         if(fallback && !content) return result("unavailable");
         if(content) {
-          if(content.readyState<1 || content.seeking || (moving && content.paused) ||
-             (v.video!==ms && v.video!==content) || !sameRate(content.playbackRate,1)) return result("waiting");
-          // If the site supplies its own clock it must describe this same video.
-          if(v.video===ms && (!Number.isFinite(content.duration) ||
-             Math.abs(content.duration-v.duration)>2 || Math.abs(content.currentTime-at)>1)) return result("waiting");
+          if(!matchesClock(v,content) || (moving && content.paused)) return result("waiting");
           if(site!=="nico" && (!Number.isFinite(content.duration) || requested>=content.duration)) return result("waiting");
         }
         s.lastJump=now;

@@ -489,6 +489,54 @@ int surveyTrial(const fs::path& base) {
     return 0;
 }
 
+// Exercise the real host polling loop against an offline player. The first
+// request is ignored, then the player drops fullscreen as the preroll ends.
+int fullscreenTrial(const fs::path& base) {
+    WebPlayer web;
+    localTest::prepare(web,base);
+    ShowWindow(web.window,SW_HIDE);
+    Microsoft::WRL::ComPtr<ICoreWebView2_8> audio;
+    check_hresult(web.view.As(&audio));
+    check_hresult(audio->put_IsMuted(TRUE));
+    web.watchNavigation(std::make_shared<PlaybackNavigation>(localTest::page));
+    web.installPlayback(WebPlayer::pageCondition(localTest::page),PlaybackSite::nico);
+    check_hresult(web.view->Navigate(localTest::page));
+    const auto deadline=GetTickCount64()+6000;
+    while(!web.navigation->atPlayer() && GetTickCount64()<deadline) pump(40);
+    if(!web.navigation->atPlayer() || !web.startup) return 61;
+    if(evaluate(web,LR"JS((()=>{
+        const panel=document.body;
+        panel.className="PlayerPresenter";
+        player.dataset.name="video-content";
+        player.style.cssText="width:100%;height:100%";
+        const ad=document.createElement("span"), button=document.createElement("button");
+        ad.textContent="広告";
+        button.style.position=ad.style.position="absolute";
+        button.style.top=ad.style.top="0";
+        panel.append(ad,button);
+        window.presses=0;
+        window.setFull=full=>{
+            button.ariaLabel=full?"全画面表示を終了":"全画面表示する";
+            panel.style.cssText=full?"width:100vw;height:100vh":"width:60vw;height:60vh";
+        };
+        setFull(false);
+        button.onclick=()=>{if(++presses>1) setFull(true)};
+        return !!window.__vrcPlayback;
+    })())JS")!=L"true") return 62;
+    auto tick=[&] {web.sync({});pump(40);};
+    for(int i=0;i<120 && evaluate(web,L"presses")!=L"2";++i) tick();
+    for(int i=0;i<35;++i) tick();
+    if(!web.startup || evaluate(web,L"presses===2 && document.body.clientWidth===innerWidth")!=L"true") return 63;
+    evaluate(web,L"document.querySelector('span').remove();setFull(false)");
+    for(int i=0;i<130 && web.startup;++i) tick();
+    if(web.startup || evaluate(web,L"presses===3 && document.body.clientWidth===innerWidth")!=L"true") return 64;
+    evaluate(web,L"setFull(false)");
+    for(int i=0;i<60;++i) tick();
+    if(evaluate(web,L"presses===3 && document.body.clientWidth<innerWidth")!=L"true") return 65;
+    std::wcout<<L"Verified browser fullscreen through preroll, missed click and manual exit"<<std::endl;
+    return 0;
+}
+
 // Emulate the site's mute shortcut in the offline WebView. The probe leaves
 // the WebView itself muted and never sends keys to the foreground window.
 int shortcutTrial(const fs::path& base) {
@@ -538,7 +586,7 @@ int shortcutTrial(const fs::path& base) {
     return 0;
 }
 
-enum class Mode { Inspect, Web, Sync, Login, Shortcut };
+enum class Mode { Inspect, Web, Sync, Login, Shortcut, Fullscreen };
 int trial(WebPlayer& web,const Actions& actions,State before,bool live,double returnTo) {
     constexpr double toleranceSeconds=5.0;
     auto available=[&](std::wstring_view action){
@@ -687,6 +735,7 @@ int wmain(int argc,wchar_t** argv) try {
         else if(a==L"--sync-test") mode=Mode::Sync;
         else if(a==L"--login-test") mode=Mode::Login;
         else if(a==L"--shortcut-test") mode=Mode::Shortcut;
+        else if(a==L"--fullscreen-test") mode=Mode::Fullscreen;
         else if(a==L"--show") show=true;
         else if(a==L"--audible") audible=true;
         else return 2;
@@ -703,9 +752,10 @@ int wmain(int argc,wchar_t** argv) try {
     auto len=GetModuleFileNameW(nullptr,exe,DWORD(std::size(exe)));
     if(len==0 || len>=std::size(exe)) return 1;
     const auto base=fs::path(exe).parent_path()/L"tests";
-    if(mode==Mode::Sync || mode==Mode::Login || mode==Mode::Shortcut) {
+    if(mode==Mode::Sync || mode==Mode::Login || mode==Mode::Shortcut || mode==Mode::Fullscreen) {
         if(live || show || audible) return 2;
         if(mode==Mode::Shortcut) return shortcutTrial(base.parent_path());
+        if(mode==Mode::Fullscreen) return fullscreenTrial(base.parent_path());
         if(mode==Mode::Login) {
             if(int result=loginTrial(base.parent_path(),true)) return result;
             if(int result=loginTrial(base.parent_path(),false)) return result;

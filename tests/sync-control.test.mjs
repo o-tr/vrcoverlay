@@ -106,6 +106,78 @@ function fixture({initial=20,delay=0,land=t=>t,canAdjust=true,url,site='standard
   return {api,ms,video,run,advance,seeks,rates,control,label,emit,location,document,videos,content};
 }
 
+function netflixFixture() {
+  const p=fixture({site:'netflix',url:'https://www.netflix.com/watch/123'});
+  const all=p.document.querySelectorAll;
+  p.document.querySelectorAll=s=>s.includes('postplay') ?
+    (p.prompt?[{getClientRects:()=>[{}],checkVisibility:()=>p.prompt==='visible'}]:[]) : all(s);
+  return p;
+}
+
+test('Netflix holds all transport during postplay, even if a trailer takes over the same page',()=>{
+  const p=netflixFixture();
+  p.prompt='hidden';
+  assert.equal(p.api.align(8999)[0],'content');
+  p.advance(2000);
+  assert.equal(p.api.align(8999)[0],'called');
+  p.advance(300);
+  p.prompt='visible';
+  assert.equal(p.api.align(8999)[0],'postplay');
+  p.emit('emptied');
+  p.videos[0]={...p.video,currentTime:0,duration:35};
+  p.api.release();
+  for(const prompt of ['visible',null]) {
+    p.prompt=prompt;
+    for(const motion of ['running','paused','sample','coast']) {
+      p.advance(2000);
+      const row=p.api.align(40,motion,0,9000);
+      assert.equal(row[0],'postplay');
+      assert.equal(row[1],null);
+      assert.equal(row.length,5);
+    }
+  }
+  assert.deepEqual(p.seeks,[8999]);
+  assert.deepEqual(p.control,[]);
+  p.videos[0]=p.video;
+  assert.equal(p.api.align(40,'running')[0],'content');
+  p.advance(2000);
+  assert.equal(p.api.align(40,'running')[0],'called');
+  assert.deepEqual(p.seeks,[8999,40]);
+});
+
+test('Netflix distinguishes ended media from ads and manual pauses',()=>{
+  const p=netflixFixture();
+  p.video.paused=true;
+  assert.equal(p.api.align(50,'running')[0],'content');
+  p.advance(2000);
+  assert.equal(p.api.align(50,'running')[0],'paused');
+  p.video.ended=true;
+  p.label('広告');
+  assert.equal(p.api.align(50,'running')[0],'ad');
+  p.label('');
+  assert.equal(p.api.align(50,'running')[0],'postplay');
+  p.videos.length=0;
+  assert.equal(p.api.align(50,'running')[0],'postplay');
+  assert.deepEqual(p.seeks,[]);
+  assert.deepEqual(p.control,[]);
+});
+
+test('Netflix resumes seeks after ads even with only a partial timeline',()=>{
+  const p=netflixFixture();
+  p.video.duration=600;
+  assert.equal(p.api.align(3000,'running')[0],'content');
+  p.advance(500);
+  p.label('広告');
+  assert.equal(p.api.align(3000,'running')[0],'ad');
+  p.advance(90000);
+  p.label('');
+  assert.equal(p.api.align(3000,'running')[0],'content');
+  assert.deepEqual(p.seeks,[]);
+  p.advance(2000);
+  assert.equal(p.api.align(3002,'running')[0],'called');
+  assert.deepEqual(p.seeks,[3002]);
+});
+
 function nicoFixture(options={}) {
   const p=fixture({url:'https://www.nicovideo.jp/watch/sm123',site:'nico',...options});
   p.ms.setActionHandler('seekto',null);
@@ -113,10 +185,20 @@ function nicoFixture(options={}) {
   const read=Object.getOwnPropertyDescriptor(p.video,'currentTime').get;
   p.writes=[];
   Object.defineProperty(p.video,'currentTime',{get:read,set:value=>p.writes.push(value)});
-  p.video.closest=selector=>selector==='.PlayerPresenter'?{
+  p.box={left:24,top:108,width:753,height:476};
+  p.presenter={
+    clientWidth:753,clientHeight:476,getClientRects:()=>[{}],getBoundingClientRect:()=>p.box,
     querySelector:s=>s==='button[aria-label="全画面表示する"]'?p.button:
       s==='button[aria-label="全画面表示を終了"]'?p.exitButton:null
-  }:null;
+  };
+  p.video.closest=selector=>selector==='.PlayerPresenter'?p.presenter:null;
+  p.clicks=0;
+  p.button={click:()=>++p.clicks};
+  p.expand=()=>{
+    p.exitButton={click:()=>assert.fail('unexpected exit')};
+    p.box={left:1,top:1,width:1278,height:718};
+  };
+  p.poll=(ms=500)=>{p.advance(ms);return p.api.preparePlayer()};
   return p;
 }
 
@@ -152,21 +234,20 @@ test('Nico can jump past unbuffered content without Media Session and respects m
   assert.deepEqual(p.writes,[1800]);
 });
 
-test('Nico refuses hidden, ambiguous, mismatched, ad and off-site players',()=>{
+test('Nico refuses hidden, ambiguous, mismatched and off-site players',()=>{
   for(const change of [
     p=>{p.content.length=0},
     p=>p.content.push({...p.video}),
     p=>{p.video.checkVisibility=()=>false},
-    p=>{p.video.paused=true;p.videos.push({...p.video,paused:false})},
-    p=>p.label('広告'),
     p=>{p.location.pathname='/watch/sm999'}
   ]) {
     const p=nicoFixture();
-    p.button={click:()=>assert.fail('unexpected fullscreen')};
     change(p);
     p.api.align(1800);
     assert.deepEqual(p.writes,[]);
-    assert.equal(p.api.preparePlayer(),'wait');
+    assert.equal(p.poll(),'wait');
+    assert.equal(p.poll(),'wait');
+    assert.equal(p.clicks,0);
   }
   for(const url of ['https://www.nicovideo.jp.example/watch/sm123',
     'https://www.nicovideo.jp/watch/sm1a','https://www.nicovideo.jp/watch/sm123?custom=1',
@@ -178,20 +259,103 @@ test('Nico refuses hidden, ambiguous, mismatched, ad and off-site players',()=>{
   }
 });
 
-test('Nico requests the player fullscreen control, preserving comments and existing fullscreen',()=>{
+test('Nico waits for an enabled control and confirms both the exit label and browser layout',()=>{
   const p=nicoFixture();
-  assert.equal(p.api.preparePlayer(),'wait');
-  let clicks=0;
-  p.button={click:()=>++clicks,disabled:true};
-  assert.equal(p.api.preparePlayer(),'wait');
+  p.button.disabled=true;
+  assert.equal(p.poll(),'wait');
   p.button.disabled=false;
-  assert.equal(p.api.preparePlayer(),'fullscreen');
+  assert.equal(p.poll(),'wait');
+  p.button={...p.button};
+  assert.equal(p.poll(),'wait');
+  assert.equal(p.clicks,0);
+  assert.equal(p.poll(),'wait');
+  assert.equal(p.clicks,1);
   p.exitButton={};
-  assert.equal(p.api.preparePlayer(),'done');
+  assert.equal(p.poll(2200),'wait');
+  p.expand();
+  assert.equal(p.poll(),'wait');
+  assert.equal(p.poll(),'wait');
+  assert.equal(p.poll(),'fullscreen');
+  assert.equal(p.clicks,1);
+});
+
+test('Nico can expand during a preroll without using the ad or the paused feature for seeking',()=>{
+  for(const label of [true,false]) {
+    const p=nicoFixture();
+    p.video.paused=true;
+    if(label) {
+      p.label('広告');
+      p.video.readyState=0;
+    } else p.videos.push({...p.video,paused:false});
+    assert.equal(p.poll(),'wait');
+    assert.equal(p.poll(),'wait');
+    assert.equal(p.clicks,1);
+    p.expand();
+    assert.equal(p.poll(),'wait');
+    assert.equal(p.poll(3000),'wait');
+    p.api.align(1800);
+    assert.deepEqual(p.writes,[]);
+    p.ms.setActionHandler('seekto',({seekTime})=>p.seeks.push(seekTime));
+    p.advance(3000);
+    assert.equal(p.api.align(1800)[0],'ad');
+    assert.deepEqual(p.seeks,[]);
+    assert.deepEqual(p.control,[]);
+    p.label('');
+    p.videos.length=1;
+    p.video.paused=false;
+    p.video.readyState=4;
+    assert.equal(p.poll(),'wait');
+    assert.equal(p.poll(1000),'fullscreen');
+    assert.equal(p.clicks,1);
+  }
+});
+
+test('Nico retries a missed click and restores a layout lost at the end of a preroll',()=>{
+  const p=nicoFixture();
+  p.label('広告');
+  p.poll();
+  p.poll();
+  p.poll(1500);
+  assert.equal(p.clicks,1);
+  p.poll();
+  assert.equal(p.clicks,2);
+  p.poll(3000);
+  assert.equal(p.clicks,2);
+  const normal=p.box;
+  p.expand();
+  assert.equal(p.poll(),'wait');
+  p.label('');
   p.exitButton=null;
+  p.box=normal;
+  p.poll();
+  p.poll();
+  assert.equal(p.clicks,3);
+  p.expand();
+  assert.equal(p.poll(),'wait');
+  assert.equal(p.poll(1000),'fullscreen');
+});
+
+test('Nico bounds failed requests and leaves existing fullscreen and unrelated controls alone',()=>{
+  const p=nicoFixture();
+  for(let i=0;i<12;++i) p.poll(2000);
+  assert.equal(p.clicks,3);
+  assert.equal(p.poll(),'done');
   p.document.fullscreenElement={};
   assert.equal(p.api.preparePlayer(),'done');
-  assert.equal(clicks,1);
+  for(const change of [
+    q=>{q.document.fullscreenElement={}},
+    q=>q.expand(),
+    q=>{q.expand();q.exitButton=null},
+    q=>{q.button.form={}},
+    q=>{q.presenter.checkVisibility=()=>false},
+    q=>{q.video.closest=()=>null},
+    q=>{q.video.readyState=0}
+  ]) {
+    const q=nicoFixture();
+    change(q);
+    for(let i=0;i<5;++i) q.poll();
+    assert.equal(q.clicks,0);
+  }
 });
 
 test('Nico sets browser mode at document start and preserves all other preferences and metadata',()=>{
@@ -318,6 +482,121 @@ function streamingFixture(site,options={}) {
   Object.defineProperty(p.video,'currentTime',{get:read,set:value=>p.writes.push(value)});
   return p;
 }
+
+function withMediaControls(site) {
+  const p=site==='nico'?nicoFixture():streamingFixture(site);
+  p.video.pause=()=>{p.control.push('media-pause');p.video.paused=true};
+  p.video.play=()=>{p.control.push('media-play');p.video.paused=false;return Promise.resolve()};
+  p.ms.setActionHandler('pause',null);
+  p.ms.setActionHandler('play',null);
+  p.api.align(20,'running');
+  p.advance(2100);
+  return p;
+}
+for(const site of ['nico','prime','abema']) {
+  test(site+' pauses and resumes only its own feature when Media Session is missing',()=>{
+    const p=withMediaControls(site);
+    assert.equal(p.api.align(22,'paused')[0],'pause');
+    for(let i=0;i<16;i++) {
+      p.advance(250);
+      assert.equal(p.api.align(22,'paused')[0],'paused');
+    }
+    p.api.align(22,'coast');
+    assert.equal(p.video.paused,true);
+    assert.equal(p.api.align(23,'running')[0],'resume');
+    assert.equal(p.video.paused,false);
+    p.video.paused=true;
+    p.api.align(125,'paused');
+    p.api.align(24,'running');
+    assert.deepEqual(p.control,['media-pause','media-play']);
+    assert.deepEqual(p.writes,[]);
+    assert.deepEqual(p.rates,[]);
+  });
+  test(site+' does not transfer automatic pause ownership to an ad or replacement video',()=>{
+    for(const change of [
+      p=>p.label('広告 1/2'),
+      p=>p.emit('emptied'),
+      p=>{p.location.pathname+='/other'},
+      p=>{p.video.checkVisibility=()=>false},
+      p=>{p.video.playbackRate=1.5},
+      p=>{p.videos[0]=p.content[0]={...p.video}},
+      p=>p.videos.push({...p.video,paused:false})
+    ]) {
+      const p=withMediaControls(site);
+      p.api.align(22,'paused');
+      change(p);
+      p.api.align(23,'running');
+      assert.deepEqual(p.control,['media-pause']);
+    }
+  });
+  test(site+' can resume after a QR gap when the published clock missed the local pause',()=>{
+    const p=withMediaControls(site);
+    p.ms.playbackState='playing';
+    p.ms.setPositionState({duration:9000,position:22.1});
+    p.api.align(22,'running');
+    p.advance(2100);
+    assert.equal(p.api.align(24,'paused')[0],'pause');
+    p.api.release();
+    p.advance(5000);
+    assert.equal(p.api.align(25,'running')[0],'resume');
+    assert.deepEqual(p.control,['media-pause','media-play']);
+  });
+  test(site+' prefers registered transport and refuses unsafe fallback targets',()=>{
+    const p=withMediaControls(site);
+    p.ms.setActionHandler('pause',()=>{p.control.push('pause');p.video.paused=true});
+    p.ms.setActionHandler('play',()=>{p.control.push('play');p.video.paused=false});
+    p.api.align(22,'paused');
+    p.api.align(23,'running');
+    assert.deepEqual(p.control,['pause','play']);
+    for(const change of [
+      q=>q.label('CM 0:15'),
+      q=>{q.video.checkVisibility=()=>false},
+      q=>{q.video.seeking=true},
+      q=>{q.location.pathname+='/other'},
+      q=>{q.video.playbackRate=1.25},
+      q=>{q.video.paused=true},
+      q=>{q.video.play=null},
+      q=>{q.ms.playbackState='playing';q.ms.setPositionState({position:450,duration:9000})},
+      q=>{if(site==='nico') q.content.push({...q.video});else q.videos.push({...q.video})}
+    ]) {
+      const q=withMediaControls(site);
+      change(q);
+      q.api.align(22,'paused');
+      q.api.align(23,'running');
+      assert.deepEqual(q.control,[]);
+    }
+  });
+}
+
+test('a missed pause or resume is retried from observed state with a finite budget',()=>{
+  const p=fixture();
+  let stops=0,starts=0;
+  p.ms.setActionHandler('pause',()=>{if(++stops===2)p.video.paused=true});
+  p.ms.setActionHandler('play',()=>{if(++starts===2)p.video.paused=false});
+  for(const command of ['paused','running']) {
+    for(let i=0;i<8;i++) {
+      p.api.align(21,command);
+      p.advance(250);
+    }
+  }
+  assert.equal(stops,2);
+  assert.equal(starts,2);
+  assert.equal(p.video.paused,false);
+  stops=0;
+  p.ms.setActionHandler('pause',()=>++stops);
+  for(let i=0;i<80;i++) {p.api.align(22,'paused');p.advance(250)}
+  assert.equal(stops,3);
+  assert.deepEqual(p.seeks,[]);
+});
+
+test('a failed pause does not claim a later manual pause',()=>{
+  const p=fixture();
+  p.ms.setActionHandler('pause',()=>{});
+  for(let i=0;i<20;i++) {p.api.align(20,'paused');p.advance(250)}
+  p.video.paused=true;
+  p.api.align(21,'running');
+  assert.deepEqual(p.control,[]);
+});
 
 for(const site of ['prime','abema']) {
   test(site+' uses the exact feature only in the absence of a matching seek action',()=>{
@@ -457,9 +736,11 @@ test('the published Media Session clock wins without inspecting the video',()=>{
   p.ms.playbackState='paused';
   p.ms.setPositionState({duration:9000,position:20,playbackRate:1});
   p.advance(2000);
-  assert.equal(p.api.align(20,'paused')[0],'aligned');
+  assert.equal(p.api.align(20,'sample')[0],'aligned');
+  assert.equal(p.api.align(20,'paused')[0],'paused');
+  assert.equal(p.api.align(60,'paused')[0],'paused');
   p.ms.setActionHandler('seekto',null);
-  assert.equal(p.api.align(60,'paused')[0],'unavailable');
+  assert.equal(p.api.align(60,'sample')[0],'unavailable');
   assert.deepEqual(p.seeks,[]);
   assert.deepEqual(p.rates,[]);
 });

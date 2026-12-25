@@ -107,6 +107,7 @@ struct WebPlayer {
 
     void toggle(HWND preview) {
         hidden=!hidden;
+        if(!hidden && navigation) navigation->clearPostplay();
         auto style=GetWindowLongW(window,GWL_EXSTYLE);
         SetWindowLongW(window,GWL_EXSTYLE,hidden ? style|transparent : style&~transparent);
         if(hidden) {
@@ -156,7 +157,7 @@ struct WebPlayer {
     void installPlayback(std::wstring condition,PlaybackSite site) {
         target=std::move(condition);
         const auto name=site==PlaybackSite::prime?L"prime":site==PlaybackSite::nico?L"nico":
-                        site==PlaybackSite::abema?L"abema":L"standard";
+                        site==PlaybackSite::abema?L"abema":site==PlaybackSite::netflix?L"netflix":L"standard";
         auto js=L"if("+target+L"){\n"+mediaSessionScript+L"('"+name+L"');\n}";
         auto result=std::make_shared<HRESULT>(E_PENDING);
         auto complete=Microsoft::WRL::Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
@@ -169,7 +170,8 @@ struct WebPlayer {
             if(*result==E_PENDING) MsgWaitForMultipleObjects(0,nullptr,FALSE,15,QS_ALLINPUT);
         }
         direct=SUCCEEDED(*result);
-        if(direct && site!=PlaybackSite::standard) startup=std::make_shared<Startup>(site);
+        if(direct && (site==PlaybackSite::prime || site==PlaybackSite::nico || site==PlaybackSite::abema))
+            startup=std::make_shared<Startup>(site);
     }
 
     void releaseSync() {
@@ -203,6 +205,7 @@ struct WebPlayer {
             return L"  読込中";
         if(f.state==L"paused" || f.state==L"pause") return L"  一時停止";
         if(f.state==L"ad") return L"  広告中  同期待機";
+        if(f.state==L"postplay") return L"  本編終了  巻き戻し待ち";
         if(f.state==L"content") return L"  本編待ち";
         if(f.state==L"manual-rate") return L"  手動速度";
         if(f.state==L"unavailable") return L"  操作待ち";
@@ -268,6 +271,14 @@ struct WebPlayer {
         if(direct && startup) prepareSite();
         if(!direct || goal.seconds<0) {releaseSync();return;}
         auto now=GetTickCount64();
+        const auto route=hidden && !qrMuted && navigation && navigation->site==PlaybackSite::netflix
+            ? navigation : nullptr;
+        if(route && route->rewindPostplay(goal.freshQr())) {
+            feedback.reset();
+            std::wcout<<(SUCCEEDED(view->Navigate(route->entry.c_str()))?
+                L"Player: reopening original title after postplay":L"Player: could not reopen original title")<<std::endl;
+            return;
+        }
         if(!feedback) feedback=std::make_shared<Feedback>();
         auto& f=*feedback;
         using anchor::Motion;
@@ -288,8 +299,9 @@ struct WebPlayer {
         auto expr=L"("+target+L") ? window.__vrcPlayback?.align("+std::to_wstring(goal.seconds)+
             L",'"+motion+L"',"+std::to_wstring(sent)+
             L","+std::to_wstring(contentSeconds)+L") : window.__vrcPlayback?.release(true)";
+        const auto revision=route ? route->playerRevision() : 0;
         auto done=Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-            [state=std::weak_ptr<Feedback>(feedback),request,goal,now,motion](HRESULT hr,LPCWSTR data)->HRESULT {
+            [state=std::weak_ptr<Feedback>(feedback),request,goal,now,motion,route,revision](HRESULT hr,LPCWSTR data)->HRESULT {
                 auto response=state.lock();
                 if(!response || response->request!=request || FAILED(hr) || !data) return S_OK;
                 using namespace winrt::Windows::Data::Json;
@@ -298,6 +310,7 @@ struct WebPlayer {
                     if(!JsonArray::TryParse(data,a) || a.Size()!=5) return S_OK;
                     response->lastReceived=GetTickCount64();
                     response->state=a.GetStringAt(0);
+                    if(route && revision) route->reportPlayback(revision,goal.freshQr(),response->state);
                     response->confirmed=response->state==L"aligned";
                     if(a.GetAt(1).ValueType()==JsonValueType::Number) {
                         response->drift=a.GetNumberAt(1)-a.GetNumberAt(4);

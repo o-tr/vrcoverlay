@@ -10,6 +10,14 @@ struct PlaybackTarget {
     double seconds=-1;
     Motion motion=Motion::sample;
     uint64_t observationAgeMs{};
+    int observedSecond=-1;
+
+    // The running estimate may cross a second boundary before the board
+    // actually advances. Navigation needs a real rewind, not that estimate.
+    double freshQr() const {
+        if(motion==Motion::coast || observationAgeMs>600 || seconds<0) return -1;
+        return observedSecond>=0 ? observedSecond : seconds;
+    }
 };
 
 // QR n is visible in [n,n+1). Consecutive observations straddling a
@@ -38,8 +46,10 @@ public:
             discontinuity=false;
         } else if(second>=0 && step==0 && gap<=2000) {
             ++repeats;
-            // A missing frame or minimized window is not a pause signal.
-            if(repeats>=2 && time-firstSeen>=1600) motion=Motion::paused;
+            // A QR normally lasts one second. Require three distinct
+            // captures spanning that tick plus a quarter-second of jitter.
+            // Wall time without another observation cannot signal a pause.
+            if(repeats>=2 && time-firstSeen>=1250) motion=Motion::paused;
         } else {
             const bool regular=second>=0 && step>0 && step<=3 && gap<=2000 &&
                 gap>=uint64_t(step-1)*1000 && gap<=uint64_t(step+1)*1000;
@@ -85,14 +95,14 @@ public:
             if(continuous && !bounded && elapsed<1100 && ageMs<=300) return {};
             if(elapsed<600 || (dwell<300 && elapsed<1000)) return {};
             if(dwell>0 && dwell<1000 && ageMs<=650)
-                return {second+.5+dwell*.0005+ageMs*.001,Motion::sample,ageMs};
+                return {second+.5+dwell*.0005+ageMs*.001,Motion::sample,ageMs,second};
         }
-        if(motion!=Motion::running) return {double(second),motion,ageMs};
+        if(motion!=Motion::running) return {double(second),motion,ageMs,second};
         // Repeated reads of the same number must not restart its fraction.
         // While a frozen code is still being confirmed, stay inside its bin.
         const double age=(double(now)-edgeMs)/1000;
-        if(double(observed)-edgeMs>1150) return {double(second),Motion::sample,ageMs};
-        return {second+age,ageMs>600?Motion::coast:Motion::running,ageMs};
+        if(double(observed)-edgeMs>1150) return {double(second),Motion::sample,ageMs,second};
+        return {second+age,ageMs>600?Motion::coast:Motion::running,ageMs,second};
     }
 };
 }

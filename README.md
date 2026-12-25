@@ -118,11 +118,14 @@ Virtual Desktop などの環境では、SteamVR メニューを閉じると、�
 
 ## 再生時刻の同期
 
-QR の時刻は 1 秒ごとに変わります。ずれが 1 秒以内ならシークせず、再生速度は変更しません。等速以外で再生している間は同期操作を保留します。再生と一時停止には作品ページがこの WebView の Media Session に登録した操作を使います。シークは Media Session で時刻を指定し、時刻指定が使えなければ移動方向に合う相対シークを試します。
+QR の時刻は 1 秒ごとに変わります。ずれが 1 秒以内ならシークせず、再生速度は変更しません。等速以外で再生している間は同期操作を保留します。再生、一時停止、シークには作品ページがこの WebView の Media Session に登録した操作を優先します。時刻指定が使えなければ移動方向に合う相対シークを試します。
 
-ニコニコ動画・Prime Video・ABEMA では、該当するシーク操作が登録されていないときに限り、この WebView 内で本編の動画要素を特定し、`currentTime` を設定します。広告を検出した場合や本編を特定できない場合は書き込みません。Windows 全体のメディア操作は使いません。
+中央の QR から同じ時刻を 1.25 秒以上にわたって 3 回以上読み取ると、一時停止を要求します。QR が読めなくなっただけでは一時停止しません。時刻が再び進んだときに自動で再開するのは、アプリが止めた動画だけです。
 
-- **ニコニコ動画**（`sm`・`so`）は視聴ページを開くときにアプリ内の `nvpc:watch` の `fullscreenSize` を `browser` に設定し、サイトの全画面ボタンでプレイヤーを WebView 内に広げます。コメント設定は保持し、手動で全画面を解除しても再度広げません。
+ニコニコ動画・Prime Video・ABEMA では、該当する操作が未登録の場合に限り、この WebView 内で本編の動画要素を特定して `currentTime`、`pause()`、`play()` を使います。広告を検出した場合や本編を特定できない場合は再生を操作しません。Windows 全体のメディア操作は使いません。
+
+- **Netflix** では本編終了後の案内動画を同期対象から外します。案内が出てから QR を 1 秒より大きく巻き戻すと、元の作品ページを一度だけ開き直して同期します。再読み込み時に広告が入ることがあります。
+- **ニコニコ動画**（`sm`・`so`）は視聴ページを開くときにアプリ内の `nvpc:watch` の `fullscreenSize` を `browser` に設定します。冒頭の広告中でもサイトの全画面ボタンが使えればプレイヤーを WebView 内に広げます。操作が反映されない場合や本編に切り替わる際に通常表示に戻った場合は、起動時に合計 3 回まで試します。コメント設定は保持し、全画面化の確認が済んだ後や F2 で操作画面を開いた後は自動で広げ直しません。
 - **Prime Video** は再生開始時に動画のミュートを確認し、ミュート中だけこの WebView に [M キー](https://digprjsurvey.amazon.co.jp/csad/help/node/GH5GWCRVQCKEEFM8)を 1 回送ります。その後に手動でミュートした場合は解除しません。
 - **ABEMA** は対象のエピソードに「無料」と表示されている場合に、Media Session の再生操作を優先します。再生操作がなく、動画もまだ読み込まれていないときは、本編の「視聴する」ボタンを 1 回だけ押します。初回アンケートを検出すると操作画面を開き、操作が終わると再生画面に戻ります。回答や登録は自動で行いません。
 
@@ -148,13 +151,14 @@ pwsh -NoProfile -File .\installer\build.ps1
 
 アプリ本体のテストだけなら `pwsh -NoProfile -File .\tests\ci.ps1` を実行できます。インストールの確認、合成前入力の検証、ダミー HMD による首振り試験は[隔離試験の手順](tests/vr-testing.md)を参照してください。ダミー HMD は配布物に含まれません。
 
-上記のアプリ本体のテスト後、WebView2 でログイン画面や初回アンケートの切り替え、再生同期、ミュート解除のキー操作を検証できます。ローカルのテストページとデモ用プロファイルを使うので、配信サービスへのログインや SteamVR の起動は不要です。
+上記のアプリ本体のテスト後、WebView2 でログイン画面や初回アンケートの切り替え、再生同期、ミュート解除のキー操作、広告から本編に切り替わる際の全画面化を検証できます。ローカルのテストページとデモ用プロファイルを使うので、配信サービスへのログインや SteamVR の起動は不要です。
 
 ~~~powershell
 cmake --build build/ci --config Release --target media-probe
 .\build\ci\Release\media-probe.exe --login-test
 .\build\ci\Release\media-probe.exe --sync-test
 .\build\ci\Release\media-probe.exe --shortcut-test
+.\build\ci\Release\media-probe.exe --fullscreen-test
 ~~~
 
 [VRCOverlay CI](https://github.com/o-tr/vrcoverlay/actions/workflows/windows.yml) は Windows 版のビルドと展開テスト、Linux 生成サーバーのテスト、API と Web の両イメージのビルドと起動確認を行います。

@@ -6,12 +6,18 @@
 // Top-level navigation only. Build the entry URL from the policy-checked QR.
 // Never copy a return URL out of an authentication query.
 class PlaybackNavigation {
-    enum class Page { blocked, other, preview, login, netflixHome, landing, target };
+    enum class Page { blocked, other, preview, login, netflixHome, nextTitle, landing, target };
     const LoginService* service;
     std::wstring root;
     uint64_t navigationId{},due{},retryAfter{},revision{},nextHomeCheck{};
     bool loading=false,login=false,visitedLogin=false,returned=false,playerDocument=false,refreshed=false;
     bool openedPlayer=false;
+    // Survive the short gap in clock observations during a QR seek.
+    // A new watch document has its own script and Media Session handlers.
+    struct Postplay {
+        double last=-1;
+        bool showing=false,reopening=false;
+    } end;
     Page destination=Page::other;
     Page pending=Page::other;
 
@@ -38,6 +44,8 @@ class PlaybackNavigation {
         if(netflix && under(L"/title") && original.starts_with(L"https://www.netflix.com/watch/"))
             return Page::preview;
         if(netflix && under(L"/browse")) return Page::netflixHome;
+        if(site==PlaybackSite::netflix && service->controlsFor(resource)==PlaybackSite::netflix)
+            return Page::nextTitle;
         if(under(L"/login") || under(L"/signin") || under(L"/sign-in") || under(L"/auth") ||
            (netflix && under(L"/signup")) ||
            under(L"/account") || under(L"/ap") || under(L"/gp/sign-in") ||
@@ -53,6 +61,7 @@ class PlaybackNavigation {
 
     void observe(Page page,uint64_t now) {
         ++revision;
+        if(page!=Page::target && page!=Page::nextTitle) end={};
         if(page==Page::login) visitedLogin=true;
         // A watch request may also land on /browse directly, without an
         // intermediate ProfilesGate navigation. Don't take over a viewer's
@@ -65,7 +74,7 @@ class PlaybackNavigation {
         // Allow client-side redirects to finish and a fresh playback frame
         // to replace the login surface before capture is restarted.
         if(page==Page::target) due=now+200;
-        else if((page==Page::landing || (page==Page::preview && visitedLogin)) &&
+        else if((page==Page::landing || page==Page::nextTitle || (page==Page::preview && visitedLogin)) &&
                 !returned && now>=retryAfter) due=now+500;
     }
 public:
@@ -81,6 +90,34 @@ public:
     bool signingIn() const {return login;}
     bool atPlayer() const {return !login && !loading && pending==Page::target;}
     uint64_t playerRevision() const {return atPlayer()?revision:0;}
+    void clearPostplay() {
+        if(site!=PlaybackSite::netflix) return;
+        ++revision; // Discard in-flight observations when F2 hands control to the viewer.
+        end={};
+    }
+    void reportPlayback(uint64_t check,double goal,std::wstring_view state) {
+        if(site!=PlaybackSite::netflix || !check || check!=playerRevision() || goal<0) return;
+        if(state==L"postplay") {
+            if(end.reopening) return;
+            end.showing=true;
+            end.last=std::max(end.last,goal);
+        } else if(state==L"ad" || state==L"content" || state==L"manual-rate") {
+            end.showing=false;
+        } else if(state==L"aligned" || state==L"called" || state==L"paused") {
+            if(state==L"aligned") end={};
+            end.showing=false;
+            end.last=goal;
+        }
+    }
+    // Only a fresh backward QR following a confirmed end screen may reopen
+    // the approved title. Never navigate to a URL supplied by the page.
+    bool rewindPostplay(double goal) {
+        if(!end.showing || end.reopening || goal<0 || goal+1>=end.last ||
+           login || loading || (pending!=Page::target && pending!=Page::nextTitle)) return false;
+        end.showing=false;
+        end.reopening=true;
+        return true;
+    }
     // Netflix shows its profile picker and the catalogue at the same URL.
     // Wait for the catalogue UI, ignoring results from a previous document.
     uint64_t beginHomeCheck(uint64_t now) {

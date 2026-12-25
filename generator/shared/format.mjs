@@ -14,12 +14,13 @@ export function allowed(url, patterns) {
 
 // These watch-page paths fully identify the video. Other playback URLs only
 // lose known campaign/click attribution parameters.
+export const nicoWatch = /^https:\/\/www\.nicovideo\.jp\/watch\/((?:sm|so)[0-9]+)$/;
+export const abemaEpisode = /^https:\/\/abema\.tv\/video\/episode\/([a-zA-Z0-9_-]+)$/;
 const querylessWatchPaths = [
   /^https:\/\/www\.netflix\.com\/watch\/[0-9]+$/,
   /^https:\/\/www\.primevideo\.com\/(?:-\/ja\/)?detail\/[a-zA-Z0-9_-]+$/,
   /^https:\/\/www\.amazon\.co\.jp\/gp\/video\/detail\/[a-zA-Z0-9_-]+$/,
-  /^https:\/\/www\.nicovideo\.jp\/watch\/(?:sm|so)[0-9]+$/,
-  /^https:\/\/abema\.tv\/video\/episode\/[a-zA-Z0-9_-]+$/,
+  nicoWatch, abemaEpisode,
 ];
 const trackingKeys = new Set([
   'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm_id',

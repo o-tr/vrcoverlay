@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { metadataSource, readMetadata } from '../metadata.mjs';
+import { playbackUrl } from '../shared/format.mjs';
 
 const nico = 'https://www.nicovideo.jp/watch/sm9';
 const episode = 'https://abema.tv/video/episode/90-2062_s1_p730';
@@ -41,6 +42,19 @@ test('ABEMA only uses public VideoObject data for the exact episode', async () =
   assert.equal((await hint(video('PT45S'))).seconds, 45);
   assert.equal(await hint(other + video('two minutes')), null);
   assert.equal(await hint('<script>window.data = ' + JSON.stringify({ duration: 'PT2M' }) + '</script>'), null);
+});
+
+test('canonical watch URLs keep the metadata cache key consistent with the QR', () => {
+  const patterns = ['https://www.nicovideo.jp/watch/sm{digits}', 'https://www.nicovideo.jp/watch/so{digits}',
+    'https://abema.tv/video/episode/{slug}'];
+  for (const url of [nico, 'https://www.nicovideo.jp/watch/so42', episode]) {
+    const input = url + '?from=share&autoplay=1';
+    const clean = playbackUrl(input, patterns);
+    assert.equal(clean, url);
+    assert.equal(metadataSource(input), null);
+    const endpoint = url === episode ? url : 'https://ext.nicovideo.jp/api/getthumbinfo/' + url.split('/').at(-1);
+    assert.equal(metadataSource(clean).url, endpoint);
+  }
 });
 
 test('metadata fetches are restricted, bounded and optional', async t => {

@@ -1,3 +1,5 @@
+import { abemaEpisode, nicoWatch } from './shared/format.mjs';
+
 // Read only public metadata from these two providers. A custom playback rule
 // must never turn the generator into a fetcher for arbitrary URLs.
 async function readText(request, url, signal, limit) {
@@ -53,14 +55,14 @@ function abemaInfo(html, url) {
 }
 
 export function metadataSource(url) {
-  const nico = /^https:\/\/www\.nicovideo\.jp\/watch\/((?:sm|so)\d+)$/.exec(url);
-  const abema = /^https:\/\/abema\.tv\/video\/episode\/([a-zA-Z0-9_-]+)$/.exec(url);
+  const nico = nicoWatch.exec(url);
   if (nico) {
     return {
       url: 'https://ext.nicovideo.jp/api/getthumbinfo/' + nico[1],
       limit: 64 * 1024, parse: xml => nicoInfo(xml, nico[1]),
     };
   }
+  const abema = abemaEpisode.exec(url);
   if (abema) {
     const page = 'https://abema.tv/video/episode/' + abema[1];
     return { url: page, limit: 512 * 1024, parse: html => abemaInfo(html, page) };

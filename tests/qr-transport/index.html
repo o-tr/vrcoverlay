@@ -8,6 +8,8 @@
 // before the page publishes its transport controls.
 const player=document.querySelector("video");
 setTimeout(()=>{
+  navigator.mediaSession.setActionHandler("play",()=>player.play());
+  navigator.mediaSession.setActionHandler("pause",()=>player.pause());
   navigator.mediaSession.setActionHandler("seekto",event=>{
     player.currentTime=event.seekTime;
   });

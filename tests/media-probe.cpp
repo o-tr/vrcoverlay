@@ -2,7 +2,6 @@
 #include <shlobj.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Data.Json.h>
 #include <algorithm>
 #include <chrono>
@@ -11,23 +10,17 @@
 #include "media-script.h"
 #include <iostream>
 #include <iomanip>
-#include <cwctype>
 #include <set>
 #include <string>
 #include <vector>
 namespace fs=std::filesystem;
 using namespace winrt;
-using namespace winrt::Windows::Media::Control;
 using namespace winrt::Windows::Data::Json;
 #include "webplayer.h"
 #include "qr-transport.h"
 using Microsoft::WRL::Callback;
 
 namespace {
-using Manager=GlobalSystemMediaTransportControlsSessionManager;
-using Session=GlobalSystemMediaTransportControlsSession;
-std::wstring appId;
-
 void pump(unsigned ms) {
     auto deadline=GetTickCount64()+ms;
     do {
@@ -40,15 +33,6 @@ void pump(unsigned ms) {
         if(now>=deadline) break;
         MsgWaitForMultipleObjects(0,nullptr,FALSE,DWORD(std::min<ULONGLONG>(deadline-now,30)),QS_ALLINPUT);
     }while(true);
-}
-
-template<typename T> auto complete(const T& task) {
-    auto deadline=GetTickCount64()+6000;
-    while(task.Status()==winrt::Windows::Foundation::AsyncStatus::Started) {
-        if(GetTickCount64()>deadline) {task.Cancel();throw std::runtime_error("Windows media API timeout");}
-        pump(15);
-    }
-    return task.GetResults();
 }
 
 std::wstring evaluate(WebPlayer& web,const wchar_t* expr) {
@@ -174,42 +158,6 @@ int observePlayback(WebPlayer& web,double length) {
     return 4;
 }
 
-struct WindowsControls {
-    Manager manager{nullptr};
-    std::set<std::wstring> existing;
-    void start() {
-        manager=complete(Manager::RequestAsync());
-        for(auto&& s:manager.GetSessions()) existing.emplace(s.SourceAppUserModelId().c_str());
-        std::wcout<<L"Windows media manager ready"<<std::endl;
-    }
-    Session identify(const State& video) {
-        std::vector<Session> matches;
-        int added=0;
-        for(auto&& s:manager.GetSessions()) {
-            std::wstring source=s.SourceAppUserModelId().c_str();
-            if(existing.contains(source)) continue;
-            ++added;
-            auto name=source;
-            std::transform(name.begin(),name.end(),name.begin(),[](wchar_t c){return wchar_t(towlower(c));});
-            bool self=source==appId;
-            bool webview=name.find(L"msedgewebview2")!=name.npos;
-            if(!self && !webview) continue;
-            auto info=s.GetPlaybackInfo();
-            auto flags=info.Controls();
-            auto time=s.GetTimelineProperties();
-            double pos=time.Position().count()/1e7,end=time.EndTime().count()/1e7;
-            std::wcout<<L"SMTC source="<<(self?L"host":L"webview2")<<L" play="<<flags.IsPlayEnabled()
-                      <<L" pause="<<flags.IsPauseEnabled()<<L" seekTo="<<flags.IsPlaybackPositionEnabled()
-                      <<L" fastForward="<<flags.IsFastForwardEnabled()<<L" rewind="<<flags.IsRewindEnabled()
-                      <<L" pos="<<pos<<L" duration="<<end<<std::endl;
-            bool correlated=std::abs(end-video.total)<2 && std::abs(pos-video.at)<6;
-            if(video.usable() && correlated) matches.push_back(s);
-        }
-        std::wcout<<L"New Windows sessions="<<added<<L" matched="<<matches.size()<<std::endl;
-        return matches.size()==1 ? matches.front() : Session{nullptr};
-    }
-};
-
 void observe(WebPlayer& web,const std::wstring& scope) {
     std::wstring js=L"if("+scope+L"){\n"+mediaSessionScript+L"\n}";
     auto result=std::make_shared<HRESULT>(E_PENDING);
@@ -248,71 +196,10 @@ Actions webActions(WebPlayer& web) {
     return actions;
 }
 
-// Only the offline fixture is eligible for this rate test.
-// Derive the target from the playing video in one JS turn so neither clock
-// drift nor host scheduling can turn this measurement into a large seek.
-int rateTrial(WebPlayer& web,State start) {
-    if(!start.usable() || start.paused || start.seeking || start.rate!=1 || start.total-start.at<25) return 4;
-    auto page=[&](std::wstring js) {
-        return evaluate(web,(L"("+expected+L") && ("+js+L")").c_str());
-    };
-    auto release=[&] {page(L"window.__vrcMediaTrial?.release()");};
-    auto phase=[&](double rate,int durationMs) {
-        auto command=std::wstring(LR"JS((()=>{
-            const v=[...document.querySelectorAll("video")].filter(x=>!x.ended)
-                .sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];
-            if(!v || v.paused || v.seeking || v.error || document.querySelector('[role="alertdialog"]')) return "stopped";
-            return window.__vrcMediaTrial.align(v.currentTime + )JS")
-            +std::to_wstring(rate>1?.55:-.55)+L",'running')[0];})()";
-        auto until=GetTickCount64()+durationMs+2000;
-        State first;
-        for(;;) {
-            if(rate!=1) {
-                auto status=page(command);
-                if(status!=L"\"measuring\"" && status!=L"\"adjusting\"") {
-                    std::wcout<<L"Correction refused or playback interrupted"<<std::endl;
-                    read(web);
-                    return false;
-                }
-            }
-            pump(220);
-            auto current=read(web,false);
-            if(!current.usable() || current.paused || current.seeking ||
-               std::abs(current.total-start.total)>1 || GetTickCount64()>until) {
-                std::wcout<<L"Rate probe interrupted at requested="<<rate<<std::endl;
-                read(web);
-                return false;
-            }
-            if(std::abs(current.rate-rate)>.001) {
-                if(!first.observedMs && rate!=1 && current.rate==1) continue;
-                std::wcout<<L"Rate reset by player requested="<<rate<<L" actual="<<current.rate<<std::endl;
-                return false;
-            }
-            if(!first.observedMs) first=current;
-            const double wall=(current.observedMs-first.observedMs)/1000;
-            if(wall*1000<durationMs) continue;
-            const double measured=(current.at-first.at)/wall;
-            const double frames=current.frames-first.frames;
-            std::wcout<<L"Rate requested="<<rate<<L" actual="<<current.rate<<L" measured="<<measured
-                      <<L" elapsed="<<wall<<L" frames="<<frames<<L" error="<<current.error<<std::endl;
-            return std::abs(measured-rate)<.025 && (current.frames==0 || frames>0);
-        }
-    };
-    bool ok=phase(1,1600);
-    for(auto speed:{1.05,.95}) {
-        if(!ok) break;
-        ok=phase(speed,5000);
-        release();
-        if(ok) ok=phase(1,speed>1?1600:3500);
-    }
-    return ok?0:6;
-}
-
 // Drive the same WebPlayer::sync path as the QR reader, at normal speed.
 // Do not treat a working seek callback alone as evidence of a matching title.
 int seekTrial(WebPlayer& web,int length,bool local) {
     if(!web.direct) return 3;
-    web.seekOnly=true;
     web.contentSeconds=length;
     auto matches=[&](const State& s) {
         return s.usable() && !s.ad && std::abs(s.total-length)<=2 && s.rate==1;
@@ -325,7 +212,7 @@ int seekTrial(WebPlayer& web,int length,bool local) {
         if(!IsWindow(web.window)) return 3;
         auto s=read(web,false);
         if(s.error) return 6;
-        if(local && s.usable() && s.paused && !started) {evaluate(web,L"document.querySelector('video').play()");started=true;}
+        if(local && s.usable() && s.paused && !started) {evaluate(web,L"window.__vrcMediaTrial.invoke('play')");started=true;}
         if(!matches(s) || s.paused || s.seeking || s.ready<3) {
             if(!seen && s.usable()) {
                 std::wcout<<L"Observing without commands. ad="<<s.ad<<L" duration="<<s.total<<std::endl;
@@ -345,20 +232,14 @@ int seekTrial(WebPlayer& web,int length,bool local) {
     if(local) {
         // Reuse the element and the URL. An ad indicator must inhibit automatic
         // pause as well as seeking, even when the element's duration matches.
-        evaluate(web,LR"JS((()=>{
-          window.rateEvents=0;
-          document.querySelector('video').addEventListener('ratechange',()=>++window.rateEvents);
-          const e=document.createElement('span');
-          e.id='counter';e.style='position:fixed;top:4px;right:4px';e.textContent='広告1/3● 1:13';
-          document.body.append(e);
-        })())JS");
+        evaluate(web,L"window.showTestAd(true)");
         for(int n=0;n<10;n++) {
             web.sync({38,n%2?Motion::paused:Motion::running});
             pump(270);
             auto s=read(web,false);
             if(!s.ad || s.paused || s.at>origin.at+10 || !web.feedback || web.feedback->state!=L"ad") return 18;
         }
-        evaluate(web,L"document.querySelector('#counter').remove()");
+        evaluate(web,L"window.showTestAd(false)");
         web.contentSeconds=length+200;
         web.sync({39,Motion::paused});
         pump(320);
@@ -383,7 +264,7 @@ int seekTrial(WebPlayer& web,int length,bool local) {
         }
         pump(255);
     }
-    bool advanced=samples>=5 && last.at-first.at>1 && maxError<=5 &&
+    bool advanced=samples>=5 && last.at-first.at>1 && maxError<=1 &&
                   (last.frames==0 || last.frames>first.frames);
     // A paused QR at the original position uses the site's pause and seekto.
     // Keep the same duration and ad checks in place during restoration.
@@ -392,13 +273,13 @@ int seekTrial(WebPlayer& web,int length,bool local) {
     while(GetTickCount64()<until) {
         tail=read(web,false);
         if(!matches(tail)) return 21;
-        if(tail.paused && !tail.seeking && std::abs(tail.at-origin.at)<=5) break;
+        if(tail.paused && !tail.seeking && std::abs(tail.at-origin.at)<=1) break;
         web.sync({origin.at,Motion::paused});
         pump(265);
     }
     pump(850);
     tail=read(web,false);
-    const bool restored=matches(tail) && tail.paused && !tail.seeking && std::abs(tail.at-origin.at)<=5;
+    const bool restored=matches(tail) && tail.paused && !tail.seeking && std::abs(tail.at-origin.at)<=1;
     const bool normal=!local || evaluate(web,L"window.rateEvents") == L"0";
     std::wcout<<L"Seek-only advancing="<<advanced<<L" samples="<<samples<<L" max_abs_drift="<<maxError
               <<L" duration="<<origin.total<<L" rate="<<tail.rate<<L" restored="<<restored
@@ -415,24 +296,21 @@ int driftTrial(WebPlayer& web) {
     auto before=read(web);
     if(!before.usable() || !before.muted || !before.paused || std::abs(before.at-34.281706)>.01) return 12;
     auto start=GetTickCount64();
-    evaluate(web,L"document.querySelector('video').play()");
+    evaluate(web,L"window.__vrcMediaTrial.invoke('play')");
     // Two one-second boundaries from the headset, followed by loss of
-    // the desktop. The target must keep advancing during a delayed seek.
+    // the center QR. The target keeps advancing during a delayed seek.
     anchor::PlaybackClock clock;
     clock.read(37,start-1040);
     clock.read(38,start-960);
     clock.read(38,start-40);
-    auto advance=[&](double offset=0.) {
+    auto advance=[&] {
         const auto now=GetTickCount64();
         if(now>=start+40 && clock.second==38) clock.read(39,start+40);
         if(now>=start+2040 && clock.second==39) clock.read(41,start+2040);
-        auto goal=clock.target(now);
-        if(offset) goal={39+double(now-start)/1000+offset,anchor::Motion::running};
-        web.sync(goal);
+        web.sync(clock.target(now));
         pump(50);
     };
     auto next=start;
-    bool adjusted=false;
     int consecutive=0;
     ULONGLONG within=0;
     double drift=0;
@@ -443,31 +321,33 @@ int driftTrial(WebPlayer& web) {
         auto s=read(web,false);
         auto ms=(now+GetTickCount64())/2-start;
         next=now+230;
-        if(!s.usable() || s.paused || s.rate<.949 || s.rate>1.051) return 13;
+        if(!s.usable() || s.paused || s.rate!=1) return 13;
         drift=s.at-(39+double(ms)/1000);
-        if(s.rate>1.001) adjusted=true;
-        if(s.seeking || std::abs(drift)>.5) within=0;
+        if(s.seeking || std::abs(drift)>1) within=0;
         else if(!within) within=ms;
-        if(!s.seeking && std::abs(drift)<.15 && s.rate==1) ++consecutive;
+        if(!s.seeking && std::abs(drift)<=1) ++consecutive;
         else consecutive=0;
         std::wcout<<L"Drift ms="<<ms<<L" player="<<s.at<<L" error="<<drift<<L" rate="<<s.rate<<std::endl;
     }
     auto calls=evaluate(web,L"window.driftSeeks");
-    std::wcout<<L"Follow-up seeks_total="<<calls<<L" within_500ms_after_ms="<<within
+    std::wcout<<L"Follow-up seeks_total="<<calls<<L" within_1s_after_ms="<<within
               <<L" final_drift="<<drift<<L" elapsed_ms="<<GetTickCount64()-start<<std::endl;
-    if(calls!=L"2" || !adjusted || consecutive<5 || !within) return 14;
-    // Simulate losing the QR target during an active correction, then the viewer changing speed.
-    auto until=GetTickCount64()+1150;
-    while(GetTickCount64()<until) advance(.65);
-    if(read(web,false).rate<=1) return 15;
+    if(calls!=L"2" || consecutive<5 || !within) return 14;
+    // A subsecond difference and a missing QR must leave transport alone.
+    if(!web.muteForMissingQr(true)) return 15;
+    Microsoft::WRL::ComPtr<ICoreWebView2_8> audio;
+    check_hresult(web.view.As(&audio));
+    BOOL muted{};
+    check_hresult(audio->get_IsMuted(&muted));
+    if(!muted) return 16;
     web.sync({});
-    pump(50);
-    if(read(web,false).rate!=1) return 16;
-    evaluate(web,L"document.querySelector('video').playbackRate=1.25");
-    advance(-10);
-    if(read(web,false).rate!=1.25 || evaluate(web,L"window.driftSeeks")!=L"2") return 17;
-    web.releaseSync();
-    std::wcout<<L"Verified delayed seek, convergence, speed reset on target loss and manual speed"<<std::endl;
+    auto at=read(web,false).at;
+    pump(1100);
+    auto after=read(web,false);
+    if(after.rate!=1 || after.at-at<.8 || !web.muteForMissingQr(false)) return 17;
+    check_hresult(audio->get_IsMuted(&muted));
+    if(muted || evaluate(web,L"window.driftSeeks")!=L"2") return 18;
+    std::wcout<<L"Verified delayed seek, normal speed, WebView mute and uninterrupted playback"<<std::endl;
     return 0;
 }
 
@@ -501,12 +381,12 @@ int syncTrial(WebPlayer& web,const fs::path& base) {
     while(GetTickCount64()<end) {web.sync({24});pump(100);}
     auto coast=read(web);
     if(!coast.usable() || coast.seeking || coast.at<29.5) return 10;
-    // Pause so an exact five-second boundary is deterministic.
-    evaluate(web,L"document.querySelector('video').pause()");
+    // Pause so the exact one-second boundary is deterministic.
+    evaluate(web,L"window.__vrcMediaTrial.invoke('pause')");
     pump(150);
     auto before=read(web);
     if(!before.usable() || !before.paused) return 5;
-    auto boundary=evaluate(web,L"window.__vrcMediaTrial.align(document.querySelector('video').currentTime+5)[0]");
+    auto boundary=evaluate(web,L"window.__vrcMediaTrial.align(document.querySelector('video').currentTime+1)[0]");
     if(boundary!=L"\"aligned\"") return 6;
     web.sync({});
     pump(200);
@@ -523,30 +403,17 @@ int syncTrial(WebPlayer& web,const fs::path& base) {
     return driftTrial(web);
 }
 
-enum class Mode { Inspect, Web, Windows, Sync };
-int trial(WebPlayer& web,Mode mode,const Actions& actions,const Session& session,State before,bool live,double returnTo) {
+enum class Mode { Inspect, Web, Sync };
+int trial(WebPlayer& web,const Actions& actions,State before,bool live,double returnTo) {
     constexpr double toleranceSeconds=5.0;
-    const bool viaWeb=mode==Mode::Web;
     auto available=[&](std::wstring_view action){
-        if(viaWeb) return actions.contains(std::wstring(action));
-        if(!session) return false;
-        auto flags=session.GetPlaybackInfo().Controls();
-        if(action==L"pause") return flags.IsPauseEnabled();
-        if(action==L"play") return flags.IsPlayEnabled();
-        if(action==L"seekto") return flags.IsPlaybackPositionEnabled();
-        return false;
+        return actions.contains(std::wstring(action));
     };
     auto send=[&](const std::wstring& name,double value=0.0) {
         if(!available(name) || !read(web,false).usable()) return false;
-        std::wcout<<(viaWeb?L"Web ":L"Windows ")<<name<<L" "<<value<<L" ";
-        bool dispatched=false;
-        if(viaWeb) {
-            auto js=L"("+expected+L") && window.__vrcMediaTrial?.invoke('"+name+L"',"+std::to_wstring(value)+L")";
-            dispatched=evaluate(web,js.c_str())==L"\"called\"";
-        } else if(name==L"pause") dispatched=complete(session.TryPauseAsync());
-        else if(name==L"play") dispatched=complete(session.TryPlayAsync());
-        else if(name==L"seekto")
-            dispatched=complete(session.TryChangePlaybackPositionAsync(std::llround(value*1e7)));
+        std::wcout<<L"Web "<<name<<L" "<<value<<L" ";
+        auto js=L"("+expected+L") && window.__vrcMediaTrial?.invoke('"+name+L"',"+std::to_wstring(value)+L")";
+        const bool dispatched=evaluate(web,js.c_str())==L"\"called\"";
         std::wcout<<L"dispatched="<<dispatched<<std::endl;
         return dispatched;
     };
@@ -559,7 +426,7 @@ int trial(WebPlayer& web,Mode mode,const Actions& actions,const Session& session
         } while(GetTickCount64()<until);
         return read(web);
     };
-    bool pair=viaWeb ? available(L"pause") && available(L"play") : available(before.paused?L"play":L"pause");
+    bool pair=available(L"pause") && available(L"play");
     bool absolute=available(L"seekto");
     bool relative=available(L"seekforward") && available(L"seekbackward");
     bool good=true,seekVerified=false;
@@ -662,7 +529,7 @@ int trial(WebPlayer& web,Mode mode,const Actions& actions,const Session& session
 
 int wmain(int argc,wchar_t** argv) try {
     bool show=false,audible=false;
-    bool live=false,rateTest=false;
+    bool live=false;
     double returnTo=-1,observeLength=0;
     int seekLength=0;
     Mode mode=Mode::Inspect;
@@ -674,7 +541,6 @@ int wmain(int argc,wchar_t** argv) try {
             if(!(returnTo>=0 && returnTo<1e7)) return 2;
         }
         else if(a==L"--web") mode=Mode::Web;
-        else if(a==L"--rate-test") rateTest=true;
         else if(a==L"--seek-test" && i+1<argc) {
             seekLength=std::stoi(argv[++i]);
             if(seekLength<35 || seekLength>999999) return 2;
@@ -684,21 +550,17 @@ int wmain(int argc,wchar_t** argv) try {
             if(!(observeLength>=1 && observeLength<1e7)) return 2;
         }
         else if(a==L"--sync-test") mode=Mode::Sync;
-        else if(a==L"--windows") mode=Mode::Windows;
         else if(a==L"--show") show=true;
         else if(a==L"--audible") audible=true;
         else return 2;
     }
     if((live && mode==Mode::Inspect) || (returnTo>=0 && !live)) return 2;
-    if((rateTest || observeLength || seekLength) && (mode!=Mode::Inspect || audible)) return 2;
-    if(seekLength && (rateTest || observeLength || show)) return 2;
-    if(rateTest && (observeLength || show)) return 2;
+    if((observeLength || seekLength) && (mode!=Mode::Inspect || audible)) return 2;
+    if(seekLength && (observeLength || show)) return 2;
     init_apartment(apartment_type::single_threaded);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    appId=L"VRCOverlay.MediaProbe.P"+std::to_wstring(GetCurrentProcessId());
+    const auto appId=L"VRCOverlay.MediaProbe.P"+std::to_wstring(GetCurrentProcessId());
     check_hresult(SetCurrentProcessExplicitAppUserModelID(appId.c_str()));
-    WindowsControls windows;
-    if(mode==Mode::Windows) windows.start();
     std::wcout<<std::fixed<<std::setprecision(3);
     wchar_t exe[32768]{};
     auto len=GetModuleFileNameW(nullptr,exe,DWORD(std::size(exe)));
@@ -723,7 +585,7 @@ int wmain(int argc,wchar_t** argv) try {
     Microsoft::WRL::ComPtr<ICoreWebView2_8> audio;
     check_hresult(web.view.As(&audio));
     if(!audible) check_hresult(audio->put_IsMuted(TRUE));
-    if(mode!=Mode::Windows) observe(web,scope);
+    observe(web,scope);
     if(seekLength) {web.target=expected;web.direct=true;}
     check_hresult(web.view->Navigate(url.c_str()));
     if(seekLength) return seekTrial(web,seekLength,local);
@@ -753,7 +615,7 @@ int wmain(int argc,wchar_t** argv) try {
         if(!s.usable()) {playingAt=0;continue;}
         if(!playingAt) {
             playingAt=GetTickCount64();
-            if(s.paused && local) evaluate(web,L"document.querySelector('video').play()");
+            if(s.paused && local) evaluate(web,L"window.__vrcMediaTrial.invoke('play')");
         }
         if(GetTickCount64()-playingAt>3300) break;
     }
@@ -761,14 +623,10 @@ int wmain(int argc,wchar_t** argv) try {
     BOOL playing=FALSE;
     check_hresult(audio->get_IsDocumentPlayingAudio(&playing));
     std::wcout<<L"Document audio="<<playing<<L" WebView muted="<<!audible<<std::endl;
-    Session session{nullptr};
-    Actions actions;
-    if(mode==Mode::Windows) session=windows.identify(s);
-    else actions=webActions(web);
+    auto actions=webActions(web);
     if(!s.usable()) return 3;
-    if(rateTest) return rateTrial(web,s);
     if(mode==Mode::Inspect) return 0;
-    auto result=trial(web,mode,actions,session,s,live,returnTo);
+    auto result=trial(web,actions,s,live,returnTo);
     if(mode==Mode::Web) webActions(web);
     return result;
 } catch(const hresult_error& e) {

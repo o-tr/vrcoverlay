@@ -7,6 +7,7 @@
 struct Preview {
     HWND wnd{};
     std::wstring waiting;
+    bool offerLogin=true;
     struct Button { HWND hwnd; const LoginService* service; };
     std::vector<Button> buttons;
     const LoginService* requested=nullptr;
@@ -37,7 +38,7 @@ struct Preview {
         auto self=reinterpret_cast<Preview*>(GetWindowLongPtrW(w,GWLP_USERDATA));
         if(!self) return DefWindowProcW(w,msg,wp,lp);
         if(msg==WM_SIZE && wp!=SIZE_MINIMIZED) self->layout();
-        if(msg==WM_COMMAND && HIWORD(wp)==BN_CLICKED && !self->waiting.empty()) {
+        if(msg==WM_COMMAND && HIWORD(wp)==BN_CLICKED && self->offerLogin && !self->waiting.empty()) {
             for(auto& b:self->buttons) if(b.hwnd==reinterpret_cast<HWND>(lp)) self->requested=b.service;
             return 0;
         }
@@ -63,8 +64,9 @@ struct Preview {
             FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             const int y=r.bottom/2;
             auto row=[&](int dy){return RECT{0,y+dy-21,r.right,y+dy+21};};
-            text(dc,row(self->buttons.empty()?0:-103),self->waiting.c_str(),24,RGB(99,238,215),FW_SEMIBOLD);
-            if(!self->buttons.empty()) {
+            const bool login=self->offerLogin && !self->buttons.empty();
+            text(dc,row(login?-103:0),self->waiting.c_str(),24,RGB(99,238,215),FW_SEMIBOLD);
+            if(login) {
                 text(dc,row(-12),L"配信サービスにログイン",20,RGB(239,247,249),FW_SEMIBOLD);
                 text(dc,row(116),L"ログインが済んだら、開いたウィンドウを閉じてください。",16,RGB(173,193,206));
             }
@@ -95,7 +97,7 @@ struct Preview {
     }
 
     bool key(const MSG& msg) {
-        if(waiting.empty() || buttons.empty() || msg.message!=WM_KEYDOWN ||
+        if(!offerLogin || waiting.empty() || buttons.empty() || msg.message!=WM_KEYDOWN ||
            (msg.hwnd!=wnd && !IsChild(wnd,msg.hwnd))) return false;
         if(msg.wParam==VK_TAB) {
             SetFocus(GetNextDlgTabItem(wnd,msg.hwnd==wnd?nullptr:msg.hwnd,GetKeyState(VK_SHIFT)<0));
@@ -108,12 +110,14 @@ struct Preview {
         return false;
     }
 
-    void waitText(const std::wstring& s) {
-        if(waiting==s) return;
+    void waitText(const std::wstring& s,bool login=true) {
+        if(waiting==s && offerLogin==login) return;
         waiting=s;
-        if(s.empty()) requested=nullptr;
-        if(s.empty() && IsChild(wnd,GetFocus())) SetFocus(wnd);
-        for(auto& b:buttons) ShowWindow(b.hwnd,s.empty()?SW_HIDE:SW_SHOWNA);
+        offerLogin=login;
+        const bool show=login && !s.empty();
+        if(!show) requested=nullptr;
+        if(!show && IsChild(wnd,GetFocus())) SetFocus(wnd);
+        for(auto& b:buttons) ShowWindow(b.hwnd,show?SW_SHOWNA:SW_HIDE);
         InvalidateRect(wnd,nullptr,FALSE);
     }
     ~Preview(){if(IsWindow(wnd)) DestroyWindow(wnd);}

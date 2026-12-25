@@ -148,14 +148,24 @@ public:
     std::optional<Estimate> observe(const Stereo& eyes,const Transform& head,const Observations& obs,
                                     uint64_t time,const Pose* prior=nullptr,double fallbackWidth=0);
 };
-// Disappearance requires repeated misses in the scene while
-// a good portion of the last known board should be easy to read.
-class BoardVisibility {
-    uint64_t firstMiss{},lastMiss{};
-    int misses{};
+// Losing the entire board includes turning away, occlusion, and losing
+// scene input. An unsteady frame can still prove the board is present.
+struct BoardVisibility {
+    static constexpr uint64_t hideAfter=10000;
+    uint64_t lastSeen{};
+    void observe(uint64_t time,const std::string& page,const Observations& obs,bool knownCenter);
+    bool expired(uint64_t now) const {return now>=lastSeen && now-lastSeen>=hideAfter;}
+};
+// Estimate only the motion of a measured plane in standing space. Forecasts
+// go to the display, never back into the geometric fit or QR search.
+class BoardMotion {
+    Pose previous{};
+    double previousMs{},interval{},span{};
+    bool moving=false;
+    Pose ahead(double leadMs) const;
+    V3 shift{},spin{};
 public:
-    bool lost(const Stereo& eyes,const Transform& head,const Pose& world,uint64_t time,
-              bool sawMarker);
+    std::optional<Pose> predict(const Pose& measured,double timeMs,double leadMs);
 };
 std::optional<Region> boardRegion(const Camera& view,const Transform& head,const Pose& world);
 std::vector<uint32_t> board(int second,const std::string& url); // BGRA, top down

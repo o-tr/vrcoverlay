@@ -3,20 +3,26 @@
 #include "scene-feed.h"
 #include "scene-bounds.h"
 #include <future>
+#include <cstring>
 #include <chrono>
 #include <iostream>
 #include <span>
 #include <sstream>
 #include <string_view>
+#include <utility>
 
 namespace anchor {
 namespace {
+double nowMs() {
+    using namespace std::chrono;
+    return duration<double,std::milli>(steady_clock::now().time_since_epoch()).count();
+}
 struct Gray {
     int w{},h{};
     std::span<const uint8_t> pixels;
-    Tags read(const std::string& lockedUrl,int& centerOnly) const {
+    Tags read(const std::string& lockedUrl,int& centerOnly,std::optional<Region> crop={}) const {
         if(pixels.empty()) return {};
-        return decodeDimmed(pixels.data(),w,h,w,lockedUrl,{},&centerOnly);
+        return decodeDimmed(pixels.data(),w,h,w,lockedUrl,crop,&centerOnly);
     }
     // One inexpensive attempt. Alternate scans look for a dimmed board.
     bool detect(bool dimmed) const {
@@ -31,10 +37,12 @@ struct Frame {
     Gray views[2];
     Transform head;
     ULONGLONG time{};
+    double receivedMs{};
     uint64_t generation{};
     std::string lockedUrl;
     bool probe=false,dimmed=false,checkEdges=false;
-    std::optional<Pose> corners;
+    std::optional<Pose> board;
+    bool cornersOnly=false,identical=false;
     bool stable=true;
 };
 struct Reading {
@@ -43,8 +51,12 @@ struct Reading {
     Observations obs;
     int centerOnly[2]{-1,-1};
     ULONGLONG time{};
+    double receivedMs{};
     uint64_t generation{};
     bool probe=false,found=false,stable=true;
+    explicit Reading(const Frame& frame)
+      : cameras(frame.cameras),head(frame.head),time(frame.time),receivedMs(frame.receivedMs),
+        generation(frame.generation),probe(frame.probe),stable(frame.stable) {}
 };
 
 // Use SteamVR's own application metadata. No access to the scene
@@ -69,24 +81,22 @@ bool acceptsScene(unsigned pid) {
 
 Reading process(Frame in) {
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
-    Reading out;
-    out.time=in.time;
-    out.generation=in.generation;
-    out.cameras=in.cameras;
-    out.head=in.head;
+    Reading out(in);
     if(in.probe) {
-        out.probe=true;
         out.found=in.views[0].detect(in.dimmed);
         return out;
     }
-    out.stable=in.stable;
     for(int i=0;i<2;++i) {
         auto& view=in.views[i];
         auto& tags=out.obs[i];
-        if(in.corners)
-            tags=readCorners(view.pixels.data(),view.w,in.cameras[i],in.head,*in.corners,in.lockedUrl);
+        if(in.cornersOnly)
+            tags=readCorners(view.pixels.data(),view.w,in.cameras[i],in.head,*in.board,in.lockedUrl);
         // A moved board can be outside all four predicted regions.
-        if(tags.empty()) tags=view.read(in.lockedUrl,out.centerOnly[i]);
+        if(tags.empty()) {
+            const auto crop=in.board && !in.cornersOnly ?
+                boardRegion(in.cameras[i],in.head,*in.board) : std::nullopt;
+            tags=view.read(in.lockedUrl,out.centerOnly[i],crop);
+        }
     }
     return out;
 }
@@ -130,6 +140,58 @@ std::optional<SamplePose> capturePose() {
     }
     return SamplePose{current,slow(live)};
 }
+
+// Direct-mode drivers can present the eyes without ever drawing the
+// scene in vrcompositor. Asking SteamVR to render both eyes makes those
+// pre-composition submissions available to the add-on again. The returned
+// views are opaque lifetime tokens here. Never sample them or open a window.
+class SceneRendering {
+    scene_feed::RenderDemand demand;
+    void* views[2]{};
+
+    void release() noexcept {
+        if(!views[0]) return;
+        auto compositor=vr::VRCompositor();
+        for(auto& view:views) {
+            if(view && compositor) compositor->ReleaseMirrorTextureD3D11(view);
+            view=nullptr;
+        }
+    }
+public:
+    SceneRendering()=default;
+    SceneRendering(const SceneRendering&)=delete;
+    SceneRendering& operator=(const SceneRendering&)=delete;
+    ~SceneRendering(){release();}
+    void reset() noexcept {
+        release();
+        demand={};
+    }
+    bool active() const {return demand.active();}
+    void update(ID3D11Device* device,unsigned scene,ULONGLONG now,bool received,bool idle) {
+        if(!demand.update(now,received,idle)) {
+            release();
+            return;
+        }
+        if(views[0]) return;
+        auto compositor=vr::VRCompositor();
+        if(!compositor || compositor->GetLastFrameRenderer()!=scene || FAILED(device->GetDeviceRemovedReason())) {
+            demand.failed(now);
+            return;
+        }
+        for(int i=0;i<2;++i) {
+            void* view{};
+            auto error=compositor->GetMirrorTextureD3D11(vr::EVREye(i),device,&view);
+            if(error!=vr::VRCompositorError_None || !view) {
+                release();
+                demand.failed(now);
+                std::wcout<<L"Source: stereo render request failed eye="<<i<<L" error="<<error<<std::endl;
+                return;
+            }
+            views[i]=view;
+        }
+        if(!idle) std::wcout<<L"Source: requested SteamVR stereo rendering"<<std::endl;
+    }
+};
 }
 
 struct AnchorTracker::Impl {
@@ -142,19 +204,27 @@ struct AnchorTracker::Impl {
     bool recheck=false;
     ULONGLONG nextEdges{};
     scene_feed::Reader feed;
+    SceneRendering rendering;
     ULONGLONG since{GetTickCount64()},lastRaw{},settleUntil{},lastPoseAt{},nextSceneCheck{};
+    ULONGLONG lastInvalidPose{},nextInputLog{};
+    ULONGLONG lastReport{};
     Transform lastPose{};
-    bool sceneAllowed=false,connected=false;
+    bool sceneAllowed=false,connected=false,holding=false;
     Surface gray[2];
     int w{},h{};
     // One copy/decode in flight. Join the future before destroying storage.
     std::vector<uint8_t> readback[2];
     std::future<Reading> worker;
     std::optional<Frame> copying;
+    std::optional<Observations> previousTags;
     CornerHistory history;
     BoardVisibility visibility;
+    BoardMotion movement;
+    std::optional<Pose> forecast;
+    double frameMs{},previousReadMs{},intervalMs{},decodeMs{};
     std::optional<Pose> candidate,lock;
-    ULONGLONG nextClock{};
+    ULONGLONG nextClock{},fastUntil{};
+    int decoded{},measured{},predicted{},reused{};
     ULONGLONG candidateAt{},lastGood{},nextCapture{},nextLog{},lockedAt{},activeUntil{};
     uint64_t generation{};
     unsigned scenePID{},scans{};
@@ -202,7 +272,11 @@ struct AnchorTracker::Impl {
     }
     void clearMeasurements() {
         history={};
-        visibility={};
+        previousTags.reset();
+        previousReadMs=intervalMs=0;
+        fastUntil=0;
+        movement={};
+        if(forecast) {forecast.reset();dirty=true;}
         candidate.reset();
         candidateUrl.clear();
     }
@@ -299,15 +373,19 @@ struct AnchorTracker::Impl {
     }
     void reset() {
         ++generation;
+        rendering.reset();
         feed.cancel();
         nextEdges=0;
         pending={};
         copying.reset();
         if(lock) std::wcout<<L"Anchor hidden"<<std::endl;
         lock.reset();
+        visibility={};
         clearMeasurements();
-        visible=dirty=false;
+        visible=dirty=holding=false;
         since=GetTickCount64();
+        nextInputLog=since+2000;
+        lastInvalidPose=0;
         activeUntil=since+searchFast;
         clock={};
         lockedUrl.clear();
@@ -321,10 +399,16 @@ struct AnchorTracker::Impl {
     const wchar_t* waiting() const {
         const auto now=GetTickCount64();
         if(!sceneAllowed) return L"SteamVR で VRChat の起動を待っています";
-        if(!feed.attached(now) && now>since+2000)
+        if(!feed.attached() && now>since+2000)
             return L"SteamVR 入力が未接続です。アドオンを確認して SteamVR を再起動してください";
         if(feed.failed) return L"SteamVR と同じ GPU で起動してください。共有画像を開けません";
-        if(!lastRaw && now>since+2000) return L"合成前の映像が届きません。SteamVR の描画形式を確認してください";
+        if(!lastRaw && now>since+2000) {
+            if(scene_feed::recent(now,lastInvalidPose,scene_feed::timeout))
+                return L"映像を受信中です。HMD のトラッキングを確認してください";
+            if(scene_feed::recent(now,feed.lastStale,scene_feed::timeout))
+                return L"合成前の映像が遅れています。GPU の負荷を確認してください";
+            return L"アドオン接続済み。SteamVR から左右の映像が届きません";
+        }
         if(lastRaw && recheck) return L"解像度が変わりました。スクリーン全体を正面から見てください";
         return lastRaw?L"QR アンカーを探しています":L"SteamVR の合成前映像を待っています";
     }
@@ -334,13 +418,21 @@ struct AnchorTracker::Impl {
         frame.probe=idle();
         // Do not move the board based on an eye pair from a previous
         // application, or on the head position at the end of decoding.
-        const auto draw=[&](ID3D11ShaderResourceView* pair,ULONGLONG stamp) {
+        const auto draw=[&](ID3D11ShaderResourceView* pair,ULONGLONG stamp,ULONGLONG acquiredAt) {
+            now=acquiredAt;
+            frame.receivedMs=nowMs();
             auto pose=capturePose();
-            if(!pose) return;
+            if(!pose) {
+                lastInvalidPose=now;
+                return;
+            }
             checkResolution(now);
             if(now>=nextEdges) {
                 frame.checkEdges=true;
                 nextEdges=now+1000;
+                const auto hz=vr::VRSystem()->GetFloatTrackedDeviceProperty(
+                    vr::k_unTrackedDeviceIndex_Hmd,vr::Prop_DisplayFrequency_Float);
+                frameMs=hz>0 && std::isfinite(hz) ? 1000./hz : 0;
                 edgeScan.draw(ctx,edges.rtv.Get(),pair,scene_feed::Bounds::lines,4);
                 ctx->CopyResource(edges.stage.Get(),edges.tex.Get());
             }
@@ -363,22 +455,41 @@ struct AnchorTracker::Impl {
             }
             ctx->Flush();
         };
-        if(!feed.read(now,since,draw) || !frame.time) {
+        const auto stale=feed.lastStale;
+        const bool received=feed.read(now,since,draw);
+        // Missing head tracking, stale images and failures to open the
+        // shared texture are not evidence that SteamVR skipped rendering.
+        if(!connected || feed.failed || feed.lastStale!=stale) rendering.reset();
+        else rendering.update(feed.device.Get(),scenePID,now,received,frame.probe);
+        if(!received || !frame.time) {
             // Poll the pending request on the next UI tick. Do not feed
             // stale frames to visibility, geometry or playback estimation.
             nextCapture=now;
             return;
         }
-        if(!lastRaw) std::wcout<<L"Source: pre-composition GPU stereo"<<std::endl;
+        if(holding) {
+            std::wcout<<L"Source: scene input resumed gap_ms="<<now-lastRaw<<std::endl;
+            holding=false;
+        } else if(!lastRaw) std::wcout<<L"Source: pre-composition GPU stereo"<<std::endl;
+        lastInvalidPose=0;
         lastRaw=now;
         if(visible) {
             const auto target=clock.target(now);
             const bool nearTick=target.motion==Motion::running &&
                 std::abs(target.seconds-std::round(target.seconds))<.12;
             const bool needClock=nearTick || target.motion==Motion::sample;
-            if(!recheck && frame.stable && !needClock && now<nextClock) frame.corners=lock;
+            if(!recheck && frame.stable) frame.board=lock;
+            if(frame.board && now<nextClock && !needClock) frame.cornersOnly=true;
             else nextClock=now+145;
-            nextCapture=now+(needClock?24:48);
+            // Reuse only observations of this exact stereo image. A clock
+            // scan must still run if the previous pass read only corners.
+            frame.identical=frame.board && previousTags && now<=lastGood+100 &&
+                (frame.cornersOnly || previousTags->front().front().second>=0);
+            // Give the compositor the next request while this pair is
+            // decoded. Only a single shared pair can ever be outstanding.
+            const bool fast=!fixed && frame.stable && now<fastUntil;
+            nextCapture=now+(fast?0:!frame.stable || now>visibility.lastSeen+300?60:16);
+            if(fast) feed.request(now);
         }
         copying=std::move(frame);
     }
@@ -394,13 +505,28 @@ struct AnchorTracker::Impl {
             auto hr=ctx->Map(gray[i].stage.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);
             if(hr==DXGI_ERROR_WAS_STILL_DRAWING) return;
             checked(hr);
-            if(m.RowPitch==unsigned(image.w))
-                memcpy(pixels.data(),m.pData,pixels.size());
+            auto copy=[&](void* dst,const void* src,size_t length) {
+                if(copying->identical && !std::memcmp(dst,src,length)) return;
+                copying->identical=false;
+                std::memcpy(dst,src,length);
+            };
+            if(m.RowPitch==unsigned(image.w)) copy(pixels.data(),m.pData,pixels.size());
             else for(int y=0;y<image.h;++y)
-                memcpy(pixels.data()+y*image.w,static_cast<const uint8_t*>(m.pData)+y*m.RowPitch,image.w);
+                copy(pixels.data()+y*image.w,static_cast<const uint8_t*>(m.pData)+y*m.RowPitch,image.w);
             ctx->Unmap(gray[i].stage.Get(),0);
             image.pixels=pixels;
         }
+        if(copying->identical && previousTags) {
+            // Refit with this capture's cameras and head even for a repeat.
+            Reading current(*copying);
+            current.obs=std::move(*previousTags);
+            previousTags.reset();
+            copying.reset();
+            ++reused;
+            accept(current,GetTickCount64());
+            return;
+        }
+        previousTags.reset();
         worker=std::async(std::launch::async,process,std::move(*copying));
         copying.reset();
     }
@@ -414,20 +540,21 @@ struct AnchorTracker::Impl {
             }
             return;
         }
+        ++decoded;
         const auto& obs=reading.obs;
+        if(!reading.stable || obs[0].size()<2 || obs[1].size()<2) movement={};
         for(int e=0;e<2;++e) lastCount[e]=int(obs[e].size());
         const auto& tags=obs[0].empty()?obs[1]:obs[0];
         // A close-up may contain the known center clock but no corners. Use
         // the time only, never the center's apparent size or position.
         const auto center=std::max(reading.centerOnly[0],reading.centerOnly[1]);
+        if(lock) visibility.observe(reading.time,lockedUrl,obs,center>=0);
         if(lock && center>=0) {
             for(int t:reading.centerOnly) if(t>=0 && t!=center) return;
             for(const auto& eye:obs) for(const auto& tag:eye)
                 if(tag.url!=lockedUrl || (tag.second>=0 && tag.second!=center)) return;
             clock.read(center,reading.time);
             if(tags.empty()) {
-                visibility={};
-
                 if(now>=nextLog) {
                     std::wcout<<L"Anchor center clock t="<<center<<L" markers=0"<<std::endl;
                     nextLog=now+500;
@@ -436,8 +563,6 @@ struct AnchorTracker::Impl {
             }
         }
         if(!reading.stable) {
-            visibility={};
-
             candidate.reset();
             candidateUrl.clear();
             if(!lock) return;
@@ -452,11 +577,6 @@ struct AnchorTracker::Impl {
                 }
             }
             clock.read(second,reading.time);
-            return;
-        }
-        if(lock && visible && visibility.lost(reading.cameras,reading.head,*lock,reading.time,
-                                             !tags.empty())) {
-            reset();
             return;
         }
         if(!tags.empty() && lock && !tags.front().url.empty() && tags.front().url!=lockedUrl)
@@ -490,17 +610,44 @@ struct AnchorTracker::Impl {
             if(!lock) {
                 lockedUrl=fit->url;
                 lockedAt=now;
+                visibility.lastSeen=reading.time;
                 ++locks;
                 std::wcout<<L"Anchor locked #"<<locks<<std::endl;
             }
             if(!lock || fit->markers>1) nextLog=0;
         }
         lastGood=reading.time;
+        ++measured;
         candidate.reset();
         candidateUrl.clear();
-        if(!lock || (!fixed && (norm(lock->plane.o-fit->pose.plane.o)>.003*lock->width ||
-           dot(lock->plane.z,fit->pose.plane.z)<.99998 || dot(lock->plane.x,fit->pose.plane.x)<.99998))) {
+        const bool reliable=visible && !fixed && fit->stereo && fit->rms<1.25 &&
+                            obs[0].size()>=2 && obs[1].size()>=2;
+        std::optional<Pose> next;
+        if(reliable) {
+            previousTags=obs;
+            // The previous scene pair is already on its way to the HMD.
+            // Cover compositor handoff and decode time, capped in BoardMotion.
+            const auto age=nowMs()-reading.receivedMs;
+            const auto dt=reading.receivedMs-previousReadMs;
+            previousReadMs=reading.receivedMs;
+            decodeMs=age;
+            if(dt>3 && dt<40 && now<fastUntil)
+                intervalMs=intervalMs>0 ? std::lerp(intervalMs,dt,.2) : dt;
+            const double period=frameMs>0?frameMs:intervalMs;
+            if(age<40 && period>0)
+                next=movement.predict(fit->pose,reading.receivedMs,std::max(period,.5*period+age));
+            else movement={};
+        } else movement={};
+        const bool moved=lock && (norm(lock->plane.o-fit->pose.plane.o)>.003*lock->width ||
+            dot(lock->plane.z,fit->pose.plane.z)<.99998 || dot(lock->plane.x,fit->pose.plane.x)<.99998);
+        if(reliable && (moved || next)) {
+            fastUntil=now+600;
+            nextCapture=now;
+        }
+        if(!lock || (!fixed && (moved || next || forecast))) {
             lock=fit->pose;
+            forecast=next;
+            if(forecast) ++predicted;
             dirty=true;
         }
         if(now>=nextLog) {
@@ -513,6 +660,64 @@ struct AnchorTracker::Impl {
         }
     }
 
+    void logInput(ULONGLONG now,const wchar_t* state) {
+        auto* signal=feed.channel.signal;
+        auto age=[&](ULONGLONG t) {return t && t<=now ? LONG64(now-t) : -1LL;};
+        const auto captured=InterlockedCompareExchange64(&signal->captured,0,0);
+        std::wcout<<L"Source: "<<state<<L" dashboard="<<vr::VROverlay()->IsDashboardVisible()
+                  <<L" connected="<<connected<<L" render_request="<<rendering.active()
+                  <<L" revision="<<InterlockedCompareExchange(&signal->revision,0,0)
+                  <<L" open="<<feed.version<<L" request_ms="<<age(InterlockedCompareExchange64(&signal->request,0,0))
+                  <<L" capture_ms="<<age(captured)<<L" valid_ms="<<age(lastRaw)
+                  <<L" invalid_pose_ms="<<age(lastInvalidPose)<<L" stale_ms="<<age(feed.lastStale)<<std::endl;
+        nextInputLog=now+5000;
+    }
+    void reportTransfers(ULONGLONG now) {
+        auto* t=feed.channel.transfers;
+        if(!t || now<lastReport+2000 ||
+           InterlockedCompareExchange(&t->enabled,0,0)!=scene_feed::Transfers::connected) return;
+        const auto take=[](LONG& n) { return InterlockedExchange(&n,0); };
+        const auto span=lastReport ? now-lastReport : 0;
+        lastReport=now;
+        const auto batches=take(t->batches),bindings=take(t->bindings),primary=take(t->primary);
+        const auto reduced=take(t->reduced),rejected=take(t->rejected),duplicates=take(t->duplicates);
+        const auto conflicts=take(t->conflicts),pairs=take(t->pairs),busy=take(t->busy),sent=take(t->sent);
+        const auto scansDone=std::exchange(decoded,0),poses=std::exchange(measured,0);
+        const auto forecasts=std::exchange(predicted,0),repeats=std::exchange(reused,0);
+        // Normal sustained playback shouldn't generate a continuous log.
+        if(!span || (now>since+30000 && lastRaw && !holding && sent>0)) return;
+        std::wcout<<L"Source: transfer ms="<<span<<L" dashboard="<<vr::VROverlay()->IsDashboardVisible()
+                  <<L" batches="<<batches<<L" binds="<<bindings<<L" primary="<<primary
+                  <<L" reduced="<<reduced<<L" rejected="<<rejected<<L" duplicates="<<duplicates
+                  <<L" conflicts="<<conflicts<<L" pairs="<<pairs<<L" busy="<<busy<<L" sent="<<sent
+                  <<L" decoded="<<scansDone<<L" poses="<<poses<<L" predicted="<<forecasts<<L" reused="<<repeats
+                  <<L" frame_ms="<<frameMs<<L" interval_ms="<<intervalMs<<L" decode_ms="<<decodeMs<<std::endl;
+    }
+    void checkInput(ULONGLONG now,bool shown) {
+        using scene_feed::InputState;
+        switch(scene_feed::inputState(now,lastRaw,connected,shown && lock)) {
+        case InputState::waiting:
+            if(now>=nextInputLog) logInput(now,L"waiting for stereo");
+            break;
+        case InputState::live: break;
+        case InputState::holding:
+            if(!holding) {
+                logInput(now,L"scene input interrupted, holding anchor");
+                // Discard observations in flight across the gap. Do not
+                // cancel the GPU handshake or reuse an old frame as a QR.
+                holding=true;
+                ++generation;
+                copying.reset();
+                clearMeasurements();
+                nextCapture=nextEdges=nextClock=lastPoseAt=0;
+            } else if(now>=nextInputLog) logInput(now,L"holding anchor");
+            break;
+        case InputState::lost:
+            logInput(now,L"scene input lost");
+            reset();
+            break;
+        }
+    }
     bool tick(ID3D11DeviceContext* ctx,bool shown) {
         const auto now=GetTickCount64();
         const auto pid=vr::VRCompositor()->GetCurrentSceneFocusProcess();
@@ -522,8 +727,9 @@ struct AnchorTracker::Impl {
             sceneAllowed=false;
             nextSceneCheck=0;
         }
-        if(connected!=feed.attached(now)) {
+        if(connected!=feed.attached()) {
             connected=!connected;
+            if(!connected) rendering.reset();
             std::wcout<<(connected?L"Source: add-on connected":L"Source: add-on disconnected")<<std::endl;
         }
         if(!pid) return false;
@@ -533,24 +739,20 @@ struct AnchorTracker::Impl {
             if(sceneAllowed) std::wcout<<L"Source: active scene accepted"<<std::endl;
         }
         if(!sceneAllowed) return false;
-        if(lastRaw && now-lastRaw>scene_feed::timeout) {
-            std::wcout<<L"Source: scene input lost"<<std::endl;
-            reset();
-        }
+        reportTransfers(now);
+        checkInput(now,shown);
         if(lock && visible!=shown) {
             visible=shown;
             ++generation;
             copying.reset();
-            candidate.reset();
-            history={};
-            visibility={};
+            clearMeasurements();
             nextCapture=now;
             if(shown) std::wcout<<L"Anchor in standing space"<<std::endl;
         }
         if(worker.valid() && worker.wait_for(std::chrono::milliseconds(0))==std::future_status::ready)
             accept(worker.get(),now);
         if(candidate && now>candidateAt+500) {candidate.reset();candidateUrl.clear();}
-        if(lock && !visible && now>lastGood+1400) reset();
+        if(lock && (visible ? visibility.expired(now) : now>lastGood+1400)) reset();
         if(!worker.valid()) {
             if(copying) startDecode(ctx);
             else if(now>=nextCapture) {
@@ -558,9 +760,13 @@ struct AnchorTracker::Impl {
                 capture(ctx,now);
             }
         }
+        if(forecast && now>lastGood+100) {
+            forecast.reset();
+            dirty=true;
+        }
         if(lock && dirty) {
             auto api=vr::VROverlay();
-            auto transform=lock->plane.matrix();
+            auto transform=(forecast?forecast->plane:lock->plane).matrix();
             checked(api->SetOverlayTransformAbsolute(handle,vr::TrackingUniverseStanding,&transform));
             checked(api->SetOverlayWidthInMeters(handle,float(lock->width)));
             dirty=false;
@@ -577,7 +783,15 @@ AnchorTracker::AnchorTracker(ID3D11Device* dev,vr::VROverlayHandle_t handle,doub
 AnchorTracker::~AnchorTracker()=default;
 void AnchorTracker::reset(){impl->reset();}
 bool AnchorTracker::hasLocked() const {return impl->locks>0;}
-bool AnchorTracker::idle() const {return impl->idle();}
+uint64_t AnchorTracker::lastSeen() const {return impl->visibility.lastSeen;}
+DWORD AnchorTracker::pollDelay() const {
+    const auto now=GetTickCount64();
+    if(!impl->visible || impl->holding || now>impl->visibility.lastSeen+300) return 10;
+    if(now<impl->fastUntil) return 1;
+    return impl->copying || impl->worker.valid() || now>=impl->nextCapture ? 2 : 6;
+}
+// An idle sleep would use most of the freshness budget during an extra draw.
+bool AnchorTracker::idle() const {return impl->idle() && !impl->rendering.active();}
 const std::string& AnchorTracker::url() const {return impl->lockedUrl;}
 PlaybackTarget AnchorTracker::playback() const {
     auto now=GetTickCount64();
@@ -588,8 +802,10 @@ const wchar_t* AnchorTracker::waiting() const {return impl->waiting();}
 std::wstring AnchorTracker::status() const {
     std::wostringstream s;
     s<<L"QR  ";
-    if(!impl->feed.attached(GetTickCount64())) s<<L"SteamVR 入力待ち";
+    if(!impl->feed.attached()) s<<L"SteamVR 入力待ち";
     else if(!impl->sceneAllowed) s<<L"VRChat 待ち";
+    else if(impl->holding) s<<L"HOLD  入力の復帰待ち";
+    else if(scene_feed::recent(GetTickCount64(),impl->lastInvalidPose,scene_feed::timeout)) s<<L"HMD の追跡待ち";
     else if(!impl->lastRaw) s<<L"合成前映像待ち";
     else if(impl->recheck) s<<L"解像度の再確認中。スクリーン全体を正面から見てください";
     else if(impl->idle()) s<<L"IDLE";

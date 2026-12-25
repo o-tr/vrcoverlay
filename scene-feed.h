@@ -6,18 +6,14 @@
 #include <wrl/client.h>
 #include <objbase.h>
 #include <string>
+#include "scene-input.h"
 
 // One reader in the current Windows session. The viewer owns the control
 // block, requests individual pairs and gives each run a new texture name.
 // No frame is copied to the control block or saved to disk.
 namespace scene_feed {
 using Microsoft::WRL::ComPtr;
-constexpr ULONGLONG maxAge=120;
-constexpr ULONGLONG timeout=1500;
 
-inline bool recent(ULONGLONG now,ULONGLONG stamp,ULONGLONG age) {
-    return stamp && now>=stamp && now-stamp<=age;
-}
 inline DXGI_FORMAT colorFormat(DXGI_FORMAT format) {
     switch(format) {
     case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -46,9 +42,23 @@ struct alignas(8) Signal {
     LONG active;
 };
 
+// Keep the 0.5.0 control block at offset zero. The optional extension
+// holds only aggregate counts, never handles, image data or identifiers.
+struct Transfers {
+    static constexpr LONG offered=1,connected=2;
+    LONG enabled;
+    LONG batches,bindings,primary,reduced,rejected,duplicates,conflicts,pairs,busy,sent;
+};
+struct Shared {
+    Signal signal;
+    Transfers transfers;
+};
+static_assert(sizeof(Signal)==48 && offsetof(Shared,signal)==0);
+
 struct Channel {
     HANDLE mapping{};
     Signal* signal{};
+    Transfers* transfers{};
     Channel()=default;
     Channel(const Channel&)=delete;
     Channel& operator=(const Channel&)=delete;
@@ -57,25 +67,40 @@ struct Channel {
         if(signal) UnmapViewOfFile(signal);
         if(mapping) CloseHandle(mapping);
         signal=nullptr;
+        transfers=nullptr;
         mapping=nullptr;
     }
     bool connect(DWORD viewer,bool create) {
         const auto name=std::wstring(L"Local\\VRCOverlay.Scene.2.")+std::to_wstring(viewer);
         if(create) {
-            mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Signal),name.c_str());
+            mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Shared),name.c_str());
             if(mapping && GetLastError()==ERROR_ALREADY_EXISTS) {
                 close();
                 return false;
             }
         } else mapping=OpenFileMappingW(FILE_MAP_READ|FILE_MAP_WRITE,FALSE,name.c_str());
         if(!mapping) return false;
-        signal=static_cast<Signal*>(MapViewOfFile(mapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(Signal)));
+        constexpr DWORD mode=FILE_MAP_READ|FILE_MAP_WRITE;
+        if(auto* area=static_cast<Shared*>(MapViewOfFile(mapping,mode,0,0,sizeof(Shared)))) {
+            signal=&area->signal;
+            if(create) {
+                InterlockedExchange(&area->transfers.enabled,Transfers::offered);
+                transfers=&area->transfers;
+            } else {
+                const auto state=InterlockedCompareExchange(&area->transfers.enabled,Transfers::connected,Transfers::offered);
+                if(state==Transfers::offered || state==Transfers::connected) transfers=&area->transfers;
+            }
+        } else if(!create)
+            signal=static_cast<Signal*>(MapViewOfFile(mapping,mode,0,0,sizeof(Signal)));
         if(!signal || (create && FAILED(CoCreateGuid(&signal->id)))) {
             close();
             return false;
         }
         if(create) InterlockedExchange(&signal->active,1);
         return true;
+    }
+    void count(LONG Transfers::*counter) const {
+        if(transfers) InterlockedIncrement(&(transfers->*counter));
     }
     std::wstring textureName(LONG version) const {
         wchar_t id[40]{};
@@ -94,6 +119,7 @@ struct Reader {
     LONG attempted{};
     ULONGLONG retryAt{};
     bool failed{};
+    ULONGLONG lastStale{};
     ~Reader() {
         if(channel.signal) InterlockedExchange(&channel.signal->active,0);
     }
@@ -101,15 +127,20 @@ struct Reader {
         return SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&device))) &&
                channel.connect(GetCurrentProcessId(),true);
     }
-    bool attached(ULONGLONG now) const {
-        return channel.signal && recent(now,InterlockedCompareExchange64(&channel.signal->attached,0,0),timeout);
+    bool attached() const {
+        if(!channel.signal) return false;
+        const auto ping=InterlockedCompareExchange64(&channel.signal->attached,0,0);
+        return recent(GetTickCount64(),ping,timeout);
+    }
+    void request(ULONGLONG now) {
+        InterlockedExchange64(&channel.signal->request,now);
     }
     void cancel() {
         if(channel.signal) InterlockedExchange64(&channel.signal->request,0);
         view.Reset();
         mutex.Reset();
         version=attempted=0;
-        retryAt=0;
+        lastStale=retryAt=0;
         failed=false;
     }
     bool open(LONG current) {
@@ -150,16 +181,19 @@ struct Reader {
         }
         if(rev>0 && rev==version && mutex && mutex->AcquireSync(1,0)==S_OK) {
             const auto stamp=ULONGLONG(InterlockedCompareExchange64(&s->captured,0,0));
-            const bool fresh=stamp>=since && recent(now,stamp,maxAge) &&
+            // A publication can land while we open the shared texture or
+            // query the runtime. Sample the clock after taking ownership.
+            const auto acquiredAt=GetTickCount64();
+            const bool fresh=stamp>=since && recent(acquiredAt,stamp,maxAge) &&
                 InterlockedCompareExchange(&s->revision,0,0)==rev;
             if(fresh) {
-                try { draw(view.Get(),stamp); }
+                try { draw(view.Get(),stamp,acquiredAt); }
                 catch(...) {mutex->ReleaseSync(0);throw;}
-            }
+            } else lastStale=acquiredAt;
             if(FAILED(mutex->ReleaseSync(0))) return false;
             if(fresh) return true;
         }
-        InterlockedExchange64(&s->request,now);
+        request(GetTickCount64());
         return false;
     }
 };

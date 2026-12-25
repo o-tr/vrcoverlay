@@ -10,7 +10,7 @@ WORKDIR /src
 COPY CMakeLists.txt anchor.cpp anchor.h board.cpp board-main.cpp direct-frame.cpp qr-webm.cpp vp8-prob.inc url-policy.cpp url-policy.h url-patterns.txt ./
 COPY vendor/openvr.h vendor/zxing-cpp-2.3.0-core.tar.gz vendor/
 COPY tests/anchor-tests.cpp tests/url-policy-tests.cpp tests/
-COPY playback-clock.h scene-bounds.h ./
+COPY playback-clock.h scene-bounds.h scene-input.h ./
 RUN cmake -S . -B /out -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /out --parallel 4 \
     && ctest --test-dir /out --output-on-failure

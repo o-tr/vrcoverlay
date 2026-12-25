@@ -37,7 +37,15 @@ int wmain(int argc,wchar_t** argv) try {
         SendMessageW(b.hwnd,BM_CLICK,0,0);
         require(!preview.requested,"Login during playback");
     }
+    preview.waitText(L"Recovering",false);
+    for(const auto& b:preview.buttons) {
+        require(!(GetWindowLongW(b.hwnd,GWL_STYLE)&WS_VISIBLE),"Button while muted");
+        SendMessageW(b.hwnd,BM_CLICK,0,0);
+        require(!preview.requested,"Unexpected login during recovery");
+    }
     preview.waitText(L"Waiting");
+    for(const auto& b:preview.buttons)
+        require(GetWindowLongW(b.hwnd,GWL_STYLE)&WS_VISIBLE,"Missing login after expiry");
     const auto limited=anchor::UrlPolicy::parse(
         "https://www.nicovideo.jp/watch/sm{digits}\nhttps://www.nicovideo.jp/watch/so{digits}\n"
         "https://www.netflix.com.example/watch/{digits}\nhttps://example.org/watch/{slug}");

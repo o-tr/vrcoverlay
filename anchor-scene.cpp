@@ -1,9 +1,11 @@
 #include "vr-image.h"
 #include "tests/test-panel.h"
+#include "tests/sweep-ruler.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <vector>
 
@@ -52,8 +54,9 @@ float4 ps(float4 pos:SV_POSITION,float2 uv:TEXCOORD):SV_TARGET {
     // color channel goes to zero at the true edge of the scene.
     if(options.w>0 && k>0) {
         float2 d=(abs(st-.5)-.5)*float2(1,9.0/16);
-        if(d.x>0 && d.x<.04 && d.y<-.04) return float4(18*d.x,1,1,1);
-        if(d.y>0 && d.y<.04 && d.x<-.04) return float4(1,18*d.y,1,1);
+        float gain=options.w>1?5:18;
+        if(d.x>0 && d.x*gain<.72 && d.y<-.04) return float4(gain*d.x,1,1,1);
+        if(d.y>0 && d.y*gain<.72 && d.x<-.04) return float4(1,gain*d.y,1,1);
     }
     if(k>0 && all(st>=0) && all(st<=1) && options.y<1) {
         if(options.z>2) {
@@ -84,6 +87,7 @@ struct Experiment {
     ComPtr<ID3D11Buffer> parameters;
     Surface submitted[2],post[2],boardTexture;
     test::Panel display;
+    bool freshDisplay=false;
     Surface finalImage;
     int eyeWidth=1536,eyeHeight=1536;
     int viewWidth{},viewHeight{};
@@ -93,7 +97,7 @@ struct Experiment {
     int changeWidth{},changeHeight{};
     Quad plane,blit,eyeBlit[2];
     HWND window{};
-    bool silent{},hidden{},showcase{},holdTest{},sweep{};
+    bool silent{},hidden{},showcase{},holdTest{},sweep{},walk{},occlusion{};
     std::string url="https://qr.vrcoverlay.test/index.html";
     int second=-1,occluded=0;
     double x=0.22,y=0.10,z=-2.0,yaw=0.16,pitch=-0.05,boardWidth=2.60;
@@ -267,7 +271,7 @@ struct Experiment {
             u.projection[0]=float(a.left); u.projection[1]=float(a.right);
             u.projection[2]=float(a.top); u.projection[3]=float(a.bottom);
             u.options[0]=float(boardWidth); u.options[1]=float(hidden); u.options[2]=float(occluded);
-            u.options[3]=float(sweep);
+            u.options[3]=walk?2.f:float(sweep);
             ctx->UpdateSubresource(parameters.Get(),0,nullptr,&u,0,0);
             ctx->PSSetConstantBuffers(0,1,parameters.GetAddressOf());
             vr::VRTextureBounds_t bounds{0,0,float(viewWidth)/eyeWidth,float(viewHeight)/eyeHeight};
@@ -281,7 +285,7 @@ struct Experiment {
             if(error) throw std::runtime_error("Scene submit failed: "+std::to_string(error));
         }
         ctx->Flush();
-        display.sample(ctx.Get(),finalImage.tex.Get());
+        freshDisplay=display.sample(ctx.Get(),finalImage.tex.Get());
         if(!silent) {
             blit.draw(ctx.Get(),target.Get(),submitted[0].srv.Get(),panel,panel);
             for(int i=0;i<2;++i)
@@ -378,22 +382,120 @@ Score score(const Camera& cam,const Pose& target,const std::vector<uint32_t>& im
             primary(image.at(size_t(center.y)*tile+size_t(center.x)))};
 }
 
-// Verify the public OpenVR placement independently from the decoder. A
-// comparison to an asynchronously updated image would confuse one frame of
-// pose latency with a change in the actual position of a static overlay.
+// Move the game camera while the HMD remains stationary. Keep the
+// trajectory and ground truth exclusively in the test scene.
+struct Walk {
+    using Clock=std::chrono::steady_clock;
+    Clock::time_point start{};
+    test::Ruler ruler;
+    double time{},vx{},distance=2.,speed=1.1,forwardSpeed=1.15;
+    std::vector<double> lag,strafe,depth,turn,stopped;
+    void update(Experiment& app) {
+        const auto now=Clock::now();
+        if(!start.time_since_epoch().count()) {
+            if(!ruler.init(app.dev.Get())) throw std::runtime_error("Could not initialize motion ruler");
+            ruler.recordEdges=true;
+            start=now;
+        }
+        time=std::chrono::duration<double>(now-start).count();
+        auto triangle=[](double t) {
+            return std::clamp(t,0.,.5)-std::clamp(t-.5,0.,1.)+std::clamp(t-1.5,0.,.5);
+        };
+        // Two side steps with abrupt reversals, forward/back, then a
+        // smooth stick turn about the camera (not the board center).
+        double t=std::clamp(time-.6,0.,4.);
+        const auto phase=std::fmod(t,2.);
+        vx=t>0 && t<4 ? (phase<.5 || phase>=1.5 ? -speed : speed) : 0;
+        const auto x=.22-speed*triangle(phase);
+        const auto z=-distance-forwardSpeed*(triangle(time-5)+triangle(time-7));
+        const auto angle=.62*triangle(time-9.4);
+        app.x=cos(angle)*x+sin(angle)*z;
+        app.z=-sin(angle)*x+cos(angle)*z;
+        app.yaw=.16+angle;
+    }
+    void sample(const Experiment& app,const Pose& actual,double error) {
+        // Check the final panel image too: OpenVR can be displaying
+        // a different scene frame than the one just submitted above.
+        ruler.poll(app.ctx.Get());
+        if(app.freshDisplay) ruler.submit(app.ctx.Get(),app.finalImage.tex.Get(),int(time*1000));
+        if(vx!=0) {
+            strafe.push_back(error);
+            double phase=std::fmod(time-.6+.5,1.);
+            if(time>.85 && phase>.25) {
+                auto delta=app.home.unrotate(app.world.plane.o-actual.plane.o);
+                lag.push_back(std::abs(1000*delta.x/vx));
+            }
+        } else if(time>=5 && time<9) depth.push_back(error);
+        else if(time>=9.4 && time<11.4) turn.push_back(error);
+        else if(time>11.65 || (time>4.85 && time<5) || (time>9.25 && time<9.4))
+            stopped.push_back(error);
+    }
+    bool result(const Experiment& app,int missing) {
+        auto report=[](const char* name,std::vector<double>& data) {
+            std::sort(data.begin(),data.end());
+            if(data.empty()) return 1e6;
+            const double p95=data[data.size()*95/100];
+            std::cout<<"Walk "<<name<<" n="<<data.size()<<" p50="<<data[data.size()/2]
+                     <<" p95="<<p95<<" max="<<data.back()<<std::endl;
+            return p95;
+        };
+        // Convert horizontal lag to milliseconds only at constant velocity.
+        // Use the center depth of each edge (the small pitch tilts it).
+        std::vector<double> delayMs,absolute,sideEdges,depthEdges,turnEdges,stillEdges;
+        int lastTime=-1;
+        for(auto e:ruler.edges) {
+            // Worst visible edge across both eyes per displayed frame.
+            // The public pose and game camera are sampled at other times.
+            auto& group=e.time<600 ? stillEdges : e.time<4600 ? sideEdges :
+                e.time<5000 ? stillEdges : e.time<9000 ? depthEdges :
+                e.time<9400 ? stillEdges : e.time<11400 ? turnEdges : stillEdges;
+            if(e.time!=lastTime) {group.push_back(0.);lastTime=e.time;}
+            group.back()=std::max(group.back(),std::abs(e.delta));
+            if(e.vertical) continue;
+            const auto t=e.time*.001-.6;
+            const auto phase=std::fmod(t,2.);
+            if(t<.25 || t>=4 || std::fmod(t+.5,1.)<.25) continue;
+            const auto velocity=phase<.5 || phase>=1.5 ? -speed : speed;
+            const auto edgeDepth=distance+(e.reverse?.5:-.5)*app.boardWidth*sin(.16);
+            const auto& view=app.optics[e.eye];
+            const auto delay=-1000*e.delta*edgeDepth*(view.right-view.left)/(velocity*ruler.side);
+            delayMs.push_back(delay);
+            absolute.push_back(std::abs(delay));
+        }
+        report("display_ms",delayMs);
+        const auto optical=report("display_abs_ms",absolute);
+        const auto delay=report("pose_ms",lag);
+        report("pose_side_px",strafe);
+        report("pose_depth_px",depth);
+        report("pose_turn_px",turn);
+        const auto rest=report("pose_stop_px",stopped);
+        const auto side=report("side_px",sideEdges),forward=report("depth_px",depthEdges);
+        const auto yaw=report("turn_px",turnEdges),stationary=report("stop_px",stillEdges);
+        std::cout<<"Walk missing="<<missing<<std::endl;
+        ruler.verify(std::cout);
+        for(const auto& edges:ruler.errors)
+            if(edges.size()<5000 || edges[edges.size()*95/100]>10) return false;
+        return ruler.frames>=800 && sideEdges.size()>250 && depthEdges.size()>250 && turnEdges.size()>120 &&
+               delayMs.size()>500 && optical<20 && !missing && lag.size()>=80 && delay<45 &&
+               side<15 && forward<15 && yaw<18 && rest<4 && stationary<4;
+    }
+};
+
+// Verify the public OpenVR placement independently from the decoder.
 struct Sweep {
+    Walk walk;
     vr::VROverlayHandle_t handle{};
     std::vector<double> errors;
     double turn{},nod{},roll{},worst{},worstShift{};
     V3 travel{};
     int missing{};
-    void start() {
+    void start(bool turnHead) {
         if(vr::VROverlay()->FindOverlay("vrcoverlay.phase0",&handle))
             throw std::runtime_error("Missing isolated sweep test overlay");
-        triggerTest(L"Local\\VRCOverlay-Sweep-");
+        if(turnHead) triggerTest(L"Local\\VRCOverlay-Sweep-");
     }
     void sample(const Experiment& app,ULONGLONG elapsed) {
-        if(!handle) start();
+        if(!handle) start(app.sweep);
         auto api=vr::VROverlay();
         vr::HmdMatrix34_t m{};
         vr::ETrackingUniverseOrigin origin{};
@@ -428,6 +530,7 @@ struct Sweep {
             }
         }
         if(error>=0) {
+            if(app.walk) {walk.sample(app,actual,error);return;}
             if(error>worst+.2) std::cout<<"Sweep peak ms="<<elapsed<<" px="<<error<<std::endl;
             errors.push_back(error);
             worst=std::max(error,worst);
@@ -465,7 +568,7 @@ struct Validation {
     // compositor latency, independently of the player's currentTime value.
     void sampleColor(Experiment& app) {
         const auto now=GetTickCount64();
-        if(app.url.empty() || (!firstLock && !app.sweep) || now<nextColorAt) return;
+        if(app.url.empty() || (!firstLock && !app.sweep && !app.walk && !app.occlusion) || now<nextColorAt) return;
         nextColorAt=now+25;
         if(app.hidden) {lastColor=0;return;}
         if(!centers.tex) centers.init(app.dev.Get(),2,1,DXGI_FORMAT_R8G8B8A8_UNORM,true);
@@ -492,6 +595,14 @@ struct Validation {
         if(app.changeWidth && elapsed>=1100) {
             app.resizeEyes(app.changeWidth,app.changeHeight);
             app.changeWidth=0;
+        }
+        if(app.occlusion) {
+            app.hidden=(elapsed>=1000 && elapsed<13000) || elapsed>=17000;
+            return;
+        }
+        if(app.walk) {
+            motion.walk.update(app);
+            return;
         }
         if(app.sweep) {
             app.occluded=elapsed>=3000 && elapsed<7000?2:0;
@@ -521,7 +632,26 @@ struct Validation {
     }
 
     void measure(Experiment& app,ULONGLONG now) {
-        if(app.sweep) {
+        if(app.occlusion) {
+            if(!firstLock) {
+                sampleColor(app);
+                if(lastColor) {firstLock=now; motion.start(false);}
+                return;
+            }
+            // Check actual visibility, including every frame in both gaps.
+            const bool shown=vr::VROverlay()->IsOverlayVisible(motion.handle);
+            const auto elapsed=now-firstLock;
+            if(shown!=(phase%2==0)) {
+                std::cout<<"Conceal shown="<<shown<<" elapsed_ms="<<elapsed<<std::endl;
+                const int earliest[]={10700,13000,26700};
+                const int latest[]={11300,15800,27300};
+                if(phase>=3 || elapsed<earliest[phase] || elapsed>latest[phase])
+                    throw std::runtime_error("Unexpected overlay visibility");
+                ++phase;
+            }
+            return;
+        }
+        if(app.sweep || app.walk) {
             // A full image readback stalls the scene just before the turn.
             // The two center pixels suffice to see the RGB test movie begin.
             if(firstLock) motion.sample(app,now-firstLock);
@@ -576,12 +706,9 @@ struct Validation {
             writeBitmap(output+L"/partial-mask.bmp",tile,tile,mask.data());
             savedMask=true;
         }
-        const bool expectHidden=phase==4;
-        if(!expectHidden) best[phase]=std::max(best[phase],overlap);
+        best[phase]=std::max(best[phase],overlap);
         if(!firstLock && overlap>0.85) firstLock=now;
-        if(expectHidden) {
-            if(!scores[0].area && !scores[1].area) ++good[4];
-        } else if(overlap>0.985) {
+        if(overlap>0.985) {
             if(phase==1 && movedAt && !trackedAfter) trackedAfter=now-movedAt;
             ++good[phase];
             char c=scores[0].color;
@@ -603,7 +730,7 @@ struct Validation {
         bool pass=colors.find("RGB")!=std::string::npos;
         std::cout<<"Stereo colors="<<colors<<std::endl;
         if(!holdTest) std::cout<<"Move to first aligned sample: "<<trackedAfter<<" ms"<<std::endl;
-        const char* names[]={"initial","moved","one QR covered","only one QR left","lost / hidden","reacquired"};
+        const char* names[]={"initial","moved","one QR covered","only one QR left","short occlusion","reacquired"};
         const char* holdNames[]={"VR only","one corner","center restored","one corner again"};
         for(int i=0;i<(holdTest?4:6);++i) {
             std::cout<<(holdTest?holdNames[i]:names[i])<<" good="<<good[i]<<" best="<<best[i]<<std::endl;
@@ -616,7 +743,7 @@ struct Validation {
 
 int wmain(int argc,wchar_t** argv) try {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    bool test=false,showcase=false,direct=false,holdTest=false,sweep=false,bgra=false;
+    bool test=false,showcase=false,direct=false,holdTest=false,sweep=false,walk=false,distant=false,occlusion=false,bgra=false;
     int eyeWidth=1536,eyeHeight=1536,changeWidth=0,changeHeight=0;
     bool dynamicResolution=false,reuseTexture=false,ignoreRecommendation=false;
     Validation validation;
@@ -640,23 +767,32 @@ int wmain(int argc,wchar_t** argv) try {
         else if(a==L"--reuse-texture") reuseTexture=true;
         else if(a==L"--ignore-recommendation") ignoreRecommendation=true;
         else if(a==L"--sweep-test") test=direct=sweep=true;
+        else if(a==L"--walk-test") test=direct=walk=true;
+        else if(a==L"--walk-far") test=direct=walk=distant=true;
+        else if(a==L"--occlusion-test") test=direct=occlusion=true;
         else if(a==L"--showcase") test=showcase=true;
         else if(a==L"--seconds" && i+1<argc) duration=std::stoi(argv[++i]);
         else if(a==L"--record" && i+1<argc) recording=argv[++i];
         else if(a==L"--evidence" && i+1<argc) validation.output=argv[++i];
         else return 2;
     }
-    if((direct && showcase) || (sweep && holdTest) || ((reuseTexture || ignoreRecommendation) && !dynamicResolution) ||
+    if((direct && showcase) || (int(sweep)+holdTest+walk+occlusion>1) ||
+       ((reuseTexture || ignoreRecommendation) && !dynamicResolution) ||
        (reuseTexture && ignoreRecommendation) ||
        (dynamicResolution && (!direct || changeWidth))) return 2;
     Experiment app;
     app.silent=test; app.showcase=showcase;
     if(showcase) app.url="https://qr.vrcoverlay.test/showcase.html";
-    app.holdTest=holdTest; app.sweep=sweep;
+    app.holdTest=holdTest; app.sweep=sweep; app.walk=walk; app.occlusion=occlusion;
     app.eyeWidth=eyeWidth;app.eyeHeight=eyeHeight;app.bgra=bgra;
     app.changeWidth=changeWidth;app.changeHeight=changeHeight;
     app.dynamicResolution=dynamicResolution;app.reuseTexture=reuseTexture;
     app.ignoreRecommendation=ignoreRecommendation;
+    if(distant) {
+        app.boardWidth=8;app.y=1.4;app.z=-11.5;
+        validation.motion.walk.distance=-app.z;
+        validation.motion.walk.speed=validation.motion.walk.forwardSpeed=6.4;
+    }
     app.init();
     if(!recording.empty()) comparison.open(app,recording);
     auto start=GetTickCount64();
@@ -694,7 +830,8 @@ int wmain(int argc,wchar_t** argv) try {
             app.url=second<3 ? "https://qr.vrcoverlay.test/blocked.html" :
                                "https://qr.vrcoverlay.test/index.html";
             if(second>=3) {
-                if(holdTest) second=validation.phase<2?second+20:std::max(0,second-7);
+                if(occlusion) second=(second+20)%60;
+                else if(holdTest) second=validation.phase<2?second+20:std::max(0,second-7);
                 else second+=validation.phase<2?20:35;
             }
             // Only the independent verifier reads this clock. The overlay
@@ -710,13 +847,16 @@ int wmain(int argc,wchar_t** argv) try {
         comparison.update(app,now-start);
         if(test && now-start>700) {
             validation.measure(app,now);
-            if((validation.firstLock && now-validation.firstLock>(showcase?10800:12300)) || now-start>21000) break;
+            if((validation.firstLock && now-validation.firstLock>(occlusion?79500:showcase?10800:12300)) ||
+               now-start>(occlusion?90000:21000)) break;
         }
     }
     if(!recording.empty()) {
         std::cout<<"Comparison frames="<<comparison.frames<<std::endl;
         if(comparison.frames!=240) return 6;
     }
+    if(occlusion) return validation.phase==3?0:5;
+    if(walk) return validation.motion.walk.result(app,validation.motion.missing)?0:5;
     if(sweep) return validation.motion.result();
     if(showcase) return validation.saved?0:5;
     return test ? validation.result(holdTest) : 0;

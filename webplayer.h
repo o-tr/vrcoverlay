@@ -16,7 +16,7 @@ struct WebPlayer {
     HWND window{};
     bool hidden=true;
     bool direct=false;
-    bool seekOnly=false;
+    bool qrMuted=false,previousMute=false;
     int contentSeconds=0;
     struct Feedback {
         ULONGLONG lastSent{},lastReceived{},request{};
@@ -157,6 +157,23 @@ struct WebPlayer {
         view->ExecuteScript(L"window.__vrcMediaTrial?.release()",nullptr);
     }
 
+    // Mute this WebView without changing the site's player, the user's
+    // preferred volume or any other application. Keep playback running.
+    bool muteForMissingQr(bool mute) {
+        if(mute==qrMuted) return true;
+        Microsoft::WRL::ComPtr<ICoreWebView2_8> audio;
+        if(!view || FAILED(view.As(&audio))) return false;
+        BOOL current{};
+        if(FAILED(audio->get_IsMuted(&current))) return false;
+        if(mute) previousMute=current!=FALSE;
+        const BOOL desired=mute || previousMute;
+        if(current!=desired && FAILED(audio->put_IsMuted(desired))) return false;
+        if(FAILED(audio->get_IsMuted(&current)) || current!=desired) return false;
+        qrMuted=mute;
+        std::wcout<<(mute?L"Player: QR missing, muted":L"Player: QR recovered, audio restored")<<std::endl;
+        return true;
+    }
+
     std::wstring syncStatus() const {
         if(!feedback) return L"  時刻待ち";
         const auto& f=*feedback;
@@ -171,8 +188,7 @@ struct WebPlayer {
         if(f.state==L"threw") return L"  再生操作エラー";
         if(f.state==L"called" || f.state==L"settling") return L"  同期中";
         wchar_t text[80]{};
-        const auto mode=f.state==L"limited" ? L"速度補正不可" :
-            seekOnly ? L"等速同期" :
+        const auto mode=
             f.previous.motion==anchor::Motion::coast ? L"時刻推定中" : L"自動同期";
         swprintf_s(text,L"  %ls  %+.2fs  %.2f×",mode,f.drift,f.rate);
         return text;
@@ -199,7 +215,7 @@ struct WebPlayer {
         auto sent=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         auto expr=L"("+target+L") ? window.__vrcMediaTrial?.align("+std::to_wstring(goal.seconds)+
-            L",'"+motion+L"',"+std::to_wstring(sent)+(seekOnly?L",true":L",false")+
+            L",'"+motion+L"',"+std::to_wstring(sent)+
             L","+std::to_wstring(contentSeconds)+L") : window.__vrcMediaTrial?.release(true)";
         auto done=Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
             [state=std::weak_ptr<Feedback>(feedback),request,goal,now,motion](HRESULT hr,LPCWSTR data)->HRESULT {

@@ -6,7 +6,9 @@ Windows x64 の開発環境専用です。視聴アプリと SteamVR 入力は�
 
 `anchor-scene` は左右に QR スクリーンを描いて SteamVR に提出します。自動試験中はデスクトップウィンドウを作りません。視聴アプリが開けるのは試験用のローカルページだけです。ページの前に許可外の URL を提示し、許可したページが 1 回だけ開くことも確認します。
 
-- `-Direct` ではスクリーンの移動、角の遮蔽、消失、復帰を順に試します。
+- `-Direct` ではスクリーンの移動、角の遮蔽、2 秒間の消失、復帰を順に試し、短い遮蔽で再生が途切れないことを確認します。
+- `-Occlusion` はすべての QR を 12 秒間隠し、10 秒後の非表示とミュート、同じページでの復帰を検証します。再び隠し、最後の QR から 60 秒でページが閉じることを確認します。
+- `-Walk` では HMD の位置を固定し、ゲーム内の横移動、前後移動、旋回、反転、停止を再現します。定速で横移動中の `display_ms` は最終映像の左右の縁のずれを移動速度からミリ秒に換算した概算値です。正なら遅れ、負なら先行です。`display_abs_ms` はその絶対値です。`pose_ms` は最新のシーン座標と SteamVR に設定された位置を比較するため、最終映像とは異なる値になります。
 - `-Hold` では、四隅のうち 1 個だけが見える区間、時刻の入った中央だけが見える区間、全体の復帰、再び角 1 個という順に試します。復帰時にシークします。
 - `-Sweep` では仮想 HMD が 90 Hz で動作します。10 秒間で左右への回転、速い往復、横を向いて戻る動きと、うなずき約 10 度、首の傾き約 6 度、左右各 12 cm・上下各 4 cm・前後各 7 cm の移動を組み合わせます。最速の 4 秒間は中央と角 3 個を隠します。
 - `-EyeWidth` と `-EyeHeight` は片眼の提出サイズ、`-ResizeWidth` と `-ResizeHeight` は再生開始後に切り替えるサイズです。`-Bgra` で色形式を変えられます。`-OffAxis` は左右で異なる視野と 69 mm の瞳孔間距離を試します。試験シーンは投影行列から視線を計算し、視聴アプリは各眼の投影範囲を個別に取得します。`-FullSize` はテスト HMD の推奨解像度を提出サイズに合わせます。指定しないと、大きなテクスチャの右と下に空き領域が残る場合も検証できます。
@@ -49,6 +51,8 @@ pwsh -NoProfile -File installer/smoke.ps1 -Build build/ci
 追跡試験には、隔離コピーの `runtime/bin/win64/` に `build/ci/Release/VRCOverlay.addon64`、`build/installer-tools/ReShade64.dll`（ファイル名を `dxgi.dll` に変更）、`installer/ReShade.ini`（読み取り専用）を置きます。アドオンは ReShade 6.9.1 の API 21 を使います。通常の SteamVR への手動コピーは行いません。
 
 ~~~powershell
+pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Walk -FullSize -EyeWidth 2116 -EyeHeight 2116
+pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Occlusion -FullSize
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Sweep -SeekOnly -OffAxis -FullSize -EyeWidth 2096 -EyeHeight 2424
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Direct -SeekOnly -EyeWidth 1304 -EyeHeight 1520 -ResizeWidth 2144 -ResizeHeight 2320 -FullSize
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Hold -SeekOnly -EyeWidth 1728 -EyeHeight 1856 -Bgra

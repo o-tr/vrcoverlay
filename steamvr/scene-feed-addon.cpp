@@ -110,14 +110,18 @@ struct Eye {
             (desc.MiscFlags&shared) && validEye(desc.Width,desc.Height,desc.Format) &&
             colorFormat(srv.Format)==colorFormat(desc.Format);
     }
+    bool sameImage(const Eye& other) const {
+        return texture.Get()==other.texture.Get() && slice==other.slice;
+    }
     bool pair(const Eye& other) const {
         return desc.Width==other.desc.Width && desc.Height==other.desc.Height &&
             colorFormat(desc.Format)==colorFormat(other.desc.Format) &&
-            (texture.Get()!=other.texture.Get() || slice!=other.slice);
+            !sameImage(other);
     }
 };
 
 struct Writer {
+    static constexpr ULONGLONG pairAge=45;
     Channel channel;
     Output output;
     ULONGLONG nextConnect{},lastRequest{};
@@ -149,6 +153,9 @@ struct Writer {
             lastRequest=now;
         }
         auto s=channel.signal;
+        // A viewer can keep requesting frames while a render path is
+        // temporarily missing the expected descriptor bindings.
+        if(recent(now,InterlockedCompareExchange64(&s->request,0,0),maxAge)) lastRequest=now;
         if(!InterlockedCompareExchange(&s->active,0,0) || !recent(now,lastRequest,timeout*2)) {
             disconnect();
             return;
@@ -156,26 +163,43 @@ struct Writer {
         InterlockedExchange64(&s->attached,now);
     }
     void submit(api::command_list* list,const api::descriptor_table_update& descriptors) {
-        if(count>=2 || !channel.signal) return;
+        if(!channel.signal) return;
         const auto now=GetTickCount64();
+        if(count && !recent(now,time,pairAge)) nextFrame();
+        if(count>=2) return;
         const auto request=InterlockedCompareExchange64(&channel.signal->request,0,0);
         if(!recent(now,request,maxAge)) return;
         lastRequest=now;
-        // SteamVR binds current, previous and older submissions together.
-        // Only slot zero from two consecutive eye submissions is relevant.
+        channel.count(&Transfers::bindings);
+        // A direct-mode driver may only draw overlays here. Even after
+        // a successful scene capture, a single slot can be an overlay.
+        // Require the scene history and only copy its current image.
         const auto* handles=static_cast<const api::resource_view*>(descriptors.descriptors);
-        if(!handles || !handles[0].handle || !handles[1].handle || !handles[2].handle) return;
+        if(!handles || !handles[0].handle) return;
+        channel.count(&Transfers::primary);
+        if(!handles[1].handle || !handles[2].handle) {
+            channel.count(&Transfers::reduced);
+            channel.count(&Transfers::rejected);
+            return;
+        }
         Eye eye;
-        if(!eye.read(reinterpret_cast<ID3D11ShaderResourceView*>(handles[0].handle))) return;
+        if(!eye.read(reinterpret_cast<ID3D11ShaderResourceView*>(handles[0].handle))) {
+            channel.count(&Transfers::rejected);
+            return;
+        }
+        // Rebinding an eye must not poison the rest of this submission.
+        // Never pair across contexts, layouts, sizes or formats.
+        if(count && (source!=list || !eye.pair(eyes[0]))) {
+            channel.count(eye.sameImage(eyes[0]) ? &Transfers::duplicates : &Transfers::conflicts);
+            nextFrame();
+        }
         if(!count) {
             time=now;
             source=list;
             sourceDevice=list->get_device();
-        } else if(source!=list || !eye.pair(eyes[0])) {
-            count=3;
-            return;
         }
         eyes[count++]=std::move(eye);
+        if(count==2) channel.count(&Transfers::pairs);
     }
 
     // Descriptors may be recorded on a deferred context. Publish only at
@@ -184,9 +208,11 @@ struct Writer {
     void publish(api::device* submitted) {
         const auto now=GetTickCount64();
         poll(now);
-        if(count!=2 || !channel.signal || sourceDevice!=submitted || !recent(now,time,45) ||
-           !InterlockedCompareExchange(&channel.signal->active,0,0) ||
-           !recent(now,InterlockedCompareExchange64(&channel.signal->request,0,0),maxAge)) return;
+        if(!channel.signal || !recent(now,InterlockedCompareExchange64(&channel.signal->request,0,0),maxAge))
+            return;
+        channel.count(&Transfers::batches);
+        if(count!=2 || sourceDevice!=submitted || !recent(now,time,pairAge) ||
+           !InterlockedCompareExchange(&channel.signal->active,0,0)) return;
         ComPtr<ID3D11Device> device,other;
         eyes[0].texture->GetDevice(&device);
         eyes[1].texture->GetDevice(&other);
@@ -197,7 +223,10 @@ struct Writer {
         device->GetImmediateContext(&ctx);
         if(!ctx) return;
         const auto acquired=output.mutex->AcquireSync(0,0);
-        if(acquired==WAIT_TIMEOUT) return; // the viewer still owns the pair
+        if(acquired==WAIT_TIMEOUT) {
+            channel.count(&Transfers::busy);
+            return; // the viewer still owns the pair
+        }
         if(acquired!=S_OK) {
             output.clear();
             return;
@@ -208,6 +237,7 @@ struct Writer {
         InterlockedExchange64(&channel.signal->captured,time);
         InterlockedExchange64(&channel.signal->request,0);
         if(output.mutex->ReleaseSync(1)!=S_OK) output.clear();
+        else channel.count(&Transfers::sent);
     }
 };
 Writer writer;
@@ -238,7 +268,9 @@ void publishFrame(api::command_queue* queue,api::command_list* immediate=nullptr
         auto* device=queue->get_device();
         if(!device || device->get_api()!=api::device_api::d3d11) return;
         writer.publish(device);
-        writer.nextFrame();
+        // A flush from a separate D3D11 device cannot submit these eyes.
+        if(writer.sourceDevice==device || !recent(GetTickCount64(),writer.time,Writer::pairAge))
+            writer.nextFrame();
     });
 }
 

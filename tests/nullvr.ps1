@@ -1,13 +1,16 @@
 param([switch]$Interactive,[switch]$Evidence,[switch]$Showcase,[switch]$Record,[switch]$Direct,
-      [switch]$Isolated,[switch]$Sweep,[switch]$Bgra,[switch]$FullSize,[switch]$OffAxis,[switch]$MissingInput,
+      [switch]$Isolated,[switch]$Sweep,[switch]$Walk,[switch]$WalkFar,[switch]$Occlusion,[switch]$Bgra,[switch]$FullSize,[switch]$OffAxis,[switch]$MissingInput,
       [int]$ResizeWidth=0,[int]$ResizeHeight=0,[switch]$DynamicResolution,[switch]$ReuseTexture,[switch]$IgnoreRecommendation,
       [switch]$RestartViewer,
       [ValidateRange(512,4096)][int]$EyeWidth=1536,[ValidateRange(512,4096)][int]$EyeHeight=1536,
       [string]$Build=(Join-Path $PSScriptRoot '../build'),[switch]$Hold,[switch]$SeekOnly,[ValidateRange(0,3600)][int]$PreviewSeconds=0)
-$Direct=$Direct -or $Sweep -or $Hold -or (!$Interactive -and !$Showcase -and !$Record)
+$Walk=$Walk -or $WalkFar
+$Direct=$Direct -or $Sweep -or $Occlusion -or $Walk -or $Hold -or (!$Interactive -and !$Showcase -and !$Record)
 if(!$Isolated){throw 'Run only with -Isolated and the private test runtime'}
 if($RestartViewer -and (!$Direct -or $MissingInput)){throw 'The viewer restart test needs the isolated direct scene and its input'}
+if($Occlusion -and ($Walk -or $Sweep -or $Hold -or $MissingInput -or $DynamicResolution)){throw 'Use -Occlusion by itself'}
 if($Sweep -and $Hold){throw 'Choose -Sweep or -Hold'}
+if($Walk -and ($Sweep -or $Hold -or $MissingInput)){throw 'Use -Walk by itself'}
 if(($ReuseTexture -or $IgnoreRecommendation) -and !$DynamicResolution){throw 'Use -ReuseTexture or -IgnoreRecommendation with -DynamicResolution'}
 if($ReuseTexture -and $IgnoreRecommendation){throw 'Choose -ReuseTexture or -IgnoreRecommendation'}
 if($DynamicResolution) {
@@ -139,7 +142,7 @@ try {
             $sceneArgs+=@('--record',('"{0}"' -f $raw))
         }
     } elseif(!$Interactive) {
-        $sceneArgs+=if($Sweep){'--sweep-test'}elseif($Hold){'--hold-test'}else{'--direct-test'}
+        $sceneArgs+=if($Occlusion){'--occlusion-test'}elseif($WalkFar){'--walk-far'}elseif($Walk){'--walk-test'}elseif($Sweep){'--sweep-test'}elseif($Hold){'--hold-test'}else{'--direct-test'}
         if($Evidence){$sceneArgs+=@('--evidence',('"{0}"' -f $root))}
     }
     $scene=Start-Process $sceneExe -ArgumentList $sceneArgs -WindowStyle Hidden -PassThru -RedirectStandardError "$root/scene-error.txt" -RedirectStandardOutput "$root/scene.log"
@@ -163,7 +166,7 @@ try {
     $page=if($Showcase){'showcase.html'}else{'index.html'}
     "https://qr.vrcoverlay.test/$page" | Set-Content -LiteralPath $testRules -Encoding utf8NoBOM
     $playerArgs=@('--qr-patterns',('"{0}"' -f $testRules))
-    if($Interactive) {
+    if($Interactive -or $Occlusion) {
         $playerArgs+=@('--no-preview','--exit-with-scene')
     } else {
         $playerArgs+='--probe'
@@ -198,7 +201,8 @@ try {
             if(!$app.HasExited){$null=$app.CloseMainWindow();$null=$app.WaitForExit(3000)}
         }
     } else {
-        if(!$scene.WaitForExit(30000)){throw 'Test scene timeout'}
+        $sceneTimeout=if($Occlusion){100000}else{30000}
+        if(!$scene.WaitForExit($sceneTimeout)){throw 'Test scene timeout'}
         foreach($proc in $runtimeProcesses) {
             if($proc.HasExited){throw 'SteamVR process exited during the test'}
         }
@@ -280,7 +284,23 @@ try {
         if($OffAxis -and !(Select-String -LiteralPath "$root/scene.log" -Quiet -Pattern 'Test projection 0 bounds=-1\.14,0\.93,-0\.98,1\.09 origin=-0\.0345')){
             throw 'The test did not use the requested off-axis projection'
         }
-        if($Sweep) {
+        if($Occlusion) {
+            $hides=[regex]::Matches($log,'Player: hidden missing_ms=(\d+)')
+            if($hides.Count -ne 2 -or !($log -match '(?s)QR missing, muted.*QR recovered, audio restored.*QR missing, muted.*Closing idle player missing_ms=(\d+)') -or
+               [int]$Matches[1] -lt 60000 -or [int]$Matches[1] -gt 60500) {
+                throw 'Expected two mutes, one recovery and one close at 60s without reopening'
+            }
+            foreach($hide in $hides){
+                $ms=[int]$hide.Groups[1].Value
+                if($ms -lt 10000 -or $ms -gt 10250){throw "Unexpected mute after $ms ms"}
+            }
+            Write-Host 'Verified hide, mute, recovery and expiry of a single player.'
+        } elseif($Walk) {
+            if($log -match '(?s)Opening QR player.*Anchor hidden' -or
+               !(Select-String -Path "$root/scene.log" -Pattern '^Walk missing=0$' -Quiet)) {
+                throw 'Lost the overlay during game movement'
+            }
+        } elseif($Sweep) {
             Get-Content -LiteralPath "$root/optical.log"
             if(!(Select-String -Path "$root/optical.log" -Pattern '^Optical pass$' -Quiet)){
                 throw 'Synthetic HMD output failed the edge alignment test'
@@ -304,8 +324,8 @@ try {
                 if($log -notmatch '(?s)motion=coast.*Anchor center clock t=\d+ markers=0.*motion=running.*motion=coast'){
                     throw 'Missing coast / reacquire / coast transition'
                 }
-            } elseif($log -notmatch '(?s)Opening QR player.*markers=1.*Anchor hidden.*Anchor locked'){
-                throw 'Missing hide and reacquire sequence'
+            } elseif($log -match '(?s)Opening QR player.*(Anchor hidden|Player: QR missing)'){
+                throw 'A short occlusion interrupted playback'
             }
             & "$PSScriptRoot/measure-sync.ps1" -Folder $root -Check -CheckStereo
         }

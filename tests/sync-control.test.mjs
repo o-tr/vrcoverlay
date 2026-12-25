@@ -8,9 +8,9 @@ const script=readFileSync(new URL('./media-session.js',import.meta.url),'utf8');
 // Discrete-time transport with a video position the controller can only read.
 // Both the wall clock and any imprecision of the registered seek are explicit.
 function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
-  let now=0,at=initial,rate=1,pending=null,watchdog=null;
+  let now=0,at=initial,rate=1,pending=null;
   const seeks=[],control=[],rates=[],labels=[];
-  class MediaSession { setActionHandler(){} }
+  class MediaSession { setActionHandler(){} setPositionState(){} }
   const ms=new MediaSession();
   const video={
     duration:9000,clientWidth:1280,clientHeight:720,readyState:4,paused:false,ended:false,seeking:false,
@@ -27,9 +27,7 @@ function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
   win.top=win;
   const env={window:win,navigator:{mediaSession:ms},MediaSession,
     performance:{now:()=>now},Date:{now:()=>100000+now},
-    document:{querySelectorAll:selector=>selector==='video'?[video]:labels},
-    setTimeout:(fn,ms)=>{watchdog={fn,at:now+ms};return 1},
-    clearTimeout:()=>{watchdog=null}};
+    document:{querySelectorAll:selector=>selector==='video'?[video]:labels}};
   runInNewContext(script,env);
   const api=win.__vrcMediaTrial;
   ms.setActionHandler('seekto',({seekTime})=>{
@@ -42,7 +40,7 @@ function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
   function advance(ms) {
     const end=now+ms;
     while(now<end) {
-      const next=Math.min(end,pending?.time??Infinity,watchdog?.at??Infinity);
+      const next=Math.min(end,pending?.time??Infinity);
       if(!video.paused && !video.seeking && video.readyState>=3) at+=(next-now)*rate/1000;
       now=next;
       if(pending && now>=pending.time) {
@@ -50,7 +48,6 @@ function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
         pending=null;
         video.seeking=false;
       }
-      if(watchdog && now>=watchdog.at) { const fn=watchdog.fn;watchdog=null;fn(); }
     }
   }
   function run(goal,sec) {
@@ -72,9 +69,50 @@ function fixture({initial=20,delay=0,land=t=>t,canAdjust=true}={}) {
   return {api,ms,video,run,advance,seeks,rates,control,label,emit};
 }
 
+test('the published Media Session clock wins without inspecting the video',()=>{
+  const p=fixture({initial:128});
+  Object.defineProperty(p.video,'currentTime',{get(){throw Error('unexpected DOM clock read')}});
+  p.ms.playbackState='playing';
+  p.ms.setPositionState({duration:9000,position:18,playbackRate:1});
+  p.advance(2000);
+  assert.equal(p.api.align(20,'running')[0],'aligned');
+  assert.equal(p.api.align(21,'running')[0],'aligned');
+  p.ms.playbackState='paused';
+  p.ms.setPositionState({duration:9000,position:20,playbackRate:1});
+  p.advance(2000);
+  assert.equal(p.api.align(20,'paused')[0],'aligned');
+  p.ms.setActionHandler('seekto',null);
+  assert.equal(p.api.align(60,'paused')[0],'unavailable');
+  assert.deepEqual(p.seeks,[]);
+  assert.deepEqual(p.rates,[]);
+});
+test('an incomplete Media Session only falls back for the missing state',()=>{
+  const p=fixture();
+  p.ms.setPositionState({duration:9000,position:10});
+  Object.defineProperty(p.video,'currentTime',{get(){throw Error('unnecessary DOM position read')}});
+  p.advance(2000);
+  assert.equal(p.api.align(12,'running')[1],12);
+  p.ms.playbackState='paused';
+  assert.equal(p.api.align(12,'paused')[1],12);
+  p.advance(5000);
+  p.ms.playbackState='playing';
+  assert.equal(p.api.align(12,'running')[1],12);
+  p.advance(2000);
+  assert.equal(p.api.align(14,'running')[1],14);
+  assert.deepEqual(p.seeks,[]);
+});
+test('the fallback reads a frozen media element and uses only registered actions',()=>{
+  const p=fixture();
+  p.ms.setActionHandler('seekto',e=>p.seeks.push(e.seekTime));
+  Object.freeze(p.video);
+  assert.equal(p.api.align(35,'running')[0],'called');
+  assert.deepEqual(p.seeks,[35]);
+  p.api.release();
+  assert.deepEqual(p.rates,[]);
+});
 test('preroll, delayed label and a mismatched clock never control transport',()=>{
   const p=fixture({initial:0});
-  const sync=(target,mode='running')=>p.api.align(target,mode,0,true,8679);
+  const sync=(target,mode='running')=>p.api.align(target,mode,0,8679);
   p.video.duration=898.689;
   for(let n=0;n<370;n++) {
     if(n===5) p.label('広告1/3● 1:13',true,true);
@@ -102,7 +140,7 @@ test('preroll, delayed label and a mismatched clock never control transport',()=
 });
 test('a midroll with the same duration suspends all commands and resets ignored seeks',()=>{
   const p=fixture();
-  const send=(at,motion='running')=>p.api.align(at,motion,0,true,9000)[0];
+  const send=(at,motion='running')=>p.api.align(at,motion,0,9000)[0];
   let calls=0;
   p.ms.setActionHandler('seekto',()=>++calls);
   for(let i=0;i<48;i++) {send(100+i/4);p.advance(250)}
@@ -124,7 +162,7 @@ test('a midroll with the same duration suspends all commands and resets ignored 
 test('a QR gap preserves the feature check, a new media source or navigation clears it',()=>{
   for(const event of ['loadstart','emptied','pagehide','navigation']) {
     const p=fixture();
-    const sync=at=>p.api.align(at,'running',0,true,9000)[0];
+    const sync=at=>p.api.align(at,'running',0,9000)[0];
     p.label('Ad Astra');
     assert.equal(sync(20),'content');
     p.advance(2100);
@@ -146,11 +184,11 @@ test('a QR gap preserves the feature check, a new media source or navigation cle
     assert.deepEqual(p.seeks,[37.57]);
   }
 });
-test('seek-only tracking never writes rate, including after imprecise seeks and a manual override',()=>{
+test('tracking never writes rate, including after imprecise seeks and a manual override',()=>{
   for(const delta of [-.65,.65,3.075,9,182]) {
     const p=fixture({initial:50,land:t=>t-3.075,delay:210});
     for(let i=0;i<340;i++) {
-      p.api.align(50+delta+i/4,'running',0,true);
+      p.api.align(50+delta+i/4,'running');
       p.advance(250);
     }
     p.api.release();
@@ -159,7 +197,7 @@ test('seek-only tracking never writes rate, including after imprecise seeks and 
     assert.ok(p.seeks.length<=(Math.abs(delta)<1?0:2));
     p.video.playbackRate=1.25;
     const before=p.seeks.length;
-    for(let i=0;i<16;i++) {p.api.align(200+i/4,'running',0,true);p.advance(250)}
+    for(let i=0;i<16;i++) {p.api.align(200+i/4,'running');p.advance(250)}
     assert.equal(p.seeks.length,before);
     assert.deepEqual(p.rates,[1.25]);
   }
@@ -171,24 +209,33 @@ test('an ignored seek and QR jitter around the correction threshold do not cause
   for(let i=0;i<120;i++) {
     // The service continues at normal speed, ignoring small adjustments.
     const jitter=i%4===0?-.035:.035;
-    p.api.align(21.2+i/4+jitter,'running',0,true,9000);
+    p.api.align(21.05+i/4+jitter,'running',0,9000);
     p.advance(250);
   }
   assert.equal(attempts.length,2);
-  p.api.align(105,'running',0,true,9000);
+  p.api.align(105,'running',0,9000);
   assert.equal(attempts.length,3);
   assert.equal(attempts[2],105);
   assert.deepEqual(p.rates,[]);
 });
 
-test('subsecond correction in either direction restores normal speed without seeking',()=>{
-  for(const delta of [-.72,.51]) {
+test('drift up to and including one second in either direction is left alone',()=>{
+  for(const delta of [-1,-.72,0,.51,1]) {
     const p=fixture({initial:20+delta});
-    const rows=p.run(20,21);
-    assert.ok(Math.abs(rows.at(-1).error)<.1);
-    assert.equal(p.seeks.length,0);
-    assert.ok(p.rates.length>1 && p.rates.every(x=>x>=.95 && x<=1.05));
-    assert.equal(p.video.playbackRate,1);
+    p.run(20,21);
+    assert.deepEqual(p.seeks,[]);
+    assert.deepEqual(p.rates,[]);
+    assert.equal(p.api.align(41,'sample')[0],'aligned');
+    assert.equal(p.api.align(41,'paused')[0],'pause');
+    assert.deepEqual(p.seeks,[]);
+  }
+});
+test('a confirmed drift just over a second uses a seek in either direction',()=>{
+  for(const delta of [-1.01,1.01]) {
+    const p=fixture({initial:20+delta});
+    p.run(20,4);
+    assert.equal(p.seeks.length,1);
+    assert.deepEqual(p.rates,[]);
   }
 });
 test('a large difference below the 5 s hard limit is corrected after confirmation',()=>{
@@ -202,7 +249,8 @@ test('delayed, early landing receives a measured follow-up, not a seek loop',()=
     const p=fixture({initial:3450,delay:210,land:t=>t-lag});
     const rows=p.run(3789,25);
     assert.ok(p.seeks.length<=2);
-    assert.ok(rows.slice(-8).every(r=>Math.abs(r.error)<.14));
+    assert.ok(rows.slice(-8).every(r=>Math.abs(r.error)<=1));
+    assert.deepEqual(p.rates,[]);
     assert.equal(p.video.playbackRate,1);
   }
 });
@@ -211,7 +259,8 @@ test('coarse seek granularity does not cause a repeating snap back',()=>{
     const p=fixture({initial:0,delay:185,land:t=>Math.floor(t/4)*4});
     const rows=p.run(200+.25*k,90);
     assert.ok(p.seeks.length<=2,'too many corrective seeks');
-    assert.ok(rows.slice(-8).every(r=>Math.abs(r.error)<.15));
+    assert.ok(rows.slice(-8).every(r=>Math.abs(r.error)<4.2));
+    assert.deepEqual(p.rates,[]);
   }
 });
 test('a refined QR timestamp is not counted twice as a seek error',()=>{
@@ -245,17 +294,15 @@ test('manual speed, manual pause, buffering and rate refusal are respected',()=>
   assert.equal(blocked.video.playbackRate,1);
   assert.deepEqual(blocked.seeks,[]);
 });
-test('a site restoring normal speed is not continuously overridden',()=>{
+test('a site restoring normal speed is never overridden',()=>{
   const p=fixture();
+  p.video.playbackRate=1.5;
   p.run(20.5,1);
-  assert.ok(p.video.playbackRate>1);
   p.video.playbackRate=1;
-  const n=p.rates.length;
   p.run(21.5,5);
-  assert.equal(p.rates.length,n);
   p.api.release();
   p.run(26.5,1);
-  assert.ok(p.video.playbackRate>1);
+  assert.deepEqual(p.rates,[1.5,1]);
 });
 test('a paused QR without pause controls cannot trigger periodic rewinds',()=>{
   const p=fixture();
@@ -277,6 +324,17 @@ test('an ignored seek has a bounded retry budget even with a large error',()=>{
   p.run(10,1);
   assert.equal(ignored.length,4);
 });
+test('a QR gap preserves only the pause requested on the same media',()=>{
+  for(const changed of [false,true]){
+    const p=fixture();
+    assert.equal(p.api.align(20,'paused')[0],'pause');
+    p.api.release();
+    p.advance(12500);
+    if(changed) p.emit('emptied');
+    p.api.align(20,'running');
+    assert.deepEqual(p.control,changed?['pause']:['pause','play']);
+  }
+});
 test('a real pause can resume, a manual pause remains manual',()=>{
   const p=fixture();
   p.api.align(20,'paused');
@@ -289,16 +347,16 @@ test('a real pause can resume, a manual pause remains manual',()=>{
   p.api.align(20,'running');
   assert.deepEqual(p.control,['pause','play']);
 });
-test('loss of updates and disabling sync restore only the owned rate',()=>{
+test('stopping sync, losing updates and seeking never write the playback rate',()=>{
   for(const action of ['stop','lost','manual','seeking']) {
     const p=fixture();
     p.run(20.65,1);
-    assert.ok(p.video.playbackRate>1);
+    assert.deepEqual(p.rates,[]);
     if(action==='stop') p.api.release();
     if(action==='lost') p.advance(1900);
     if(action==='manual') {p.video.playbackRate=1.25;p.api.release()}
     if(action==='seeking') {p.video.seeking=true;p.api.align(22,'running')}
-    assert.equal(p.video.playbackRate,action==='manual'?1.25:1);
+    assert.deepEqual(p.rates,action==='manual'?[1.25]:[]);
   }
 });
 test('new user jumps are not suppressed as repeated corrections',()=>{

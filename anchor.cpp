@@ -417,7 +417,7 @@ int distinct(std::span<const CornerSample> samples) {
 
 std::optional<Estimate> CornerHistory::observe(const Stereo& eyes,const Transform& head,const Observations& obs,
                                                 uint64_t time,const Pose* prior,double fallbackWidth) {
-    if((obs[0].empty() && obs[1].empty()) || (!samples.empty() && time<=last)) return {};
+    if((obs[0].empty() && obs[1].empty()) || (!samples.empty() && (time<last || (time==last && !prior)))) return {};
     const auto& first=obs[0].empty()?obs[1].front():obs[0].front();
     int mask[2]{},second=-1;
     std::string url;
@@ -485,6 +485,13 @@ std::optional<Estimate> CornerHistory::observe(const Stereo& eyes,const Transfor
         }
         return result;
     };
+    // Once scale is known, a complete stereo frame gives the current
+    // pose. Averaging it with older rays biases a moving board backwards.
+    // Keep the history for acquisition and partial observations.
+    if(prior && start && stereo && std::popcount(unsigned(mask[0]|mask[1]))>=2) {
+        samples.erase(samples.begin(),samples.begin()+start);
+        return fit(samples);
+    }
     auto result=fit(samples);
     if(!result && start) {
         // A jump should not drag the fit through the old board for 350 ms.
@@ -499,34 +506,65 @@ std::optional<Estimate> solve(const Stereo& cams,const Observations& obs,double 
     return CornerHistory{}.observe(cams,{},obs,0,nullptr,fallbackWidth);
 }
 
-bool BoardVisibility::lost(const Stereo& eyes,const Transform& head,const Pose& world,uint64_t time,
-                           bool sawMarker) {
-    if(sawMarker) {
-        misses=0;
-        return false;
+void BoardVisibility::observe(uint64_t time,const std::string& page,const Observations& obs,
+                              bool knownCenter) {
+    if(time<=lastSeen || page.empty()) return;
+    // The decoder supplies a center-only time exclusively for the locked
+    // URL. Corners outside that board (including unbound codes) don't count.
+    if(knownCenter) lastSeen=time;
+    for(const auto& eye:obs) for(const auto& tag:eye)
+        if(tag.url==page) {lastSeen=time;return;}
+}
+
+std::optional<Pose> BoardMotion::predict(const Pose& measured,double timeMs,double leadMs) {
+    const auto old=previous;
+    const double dt=timeMs-previousMs;
+    const auto& a=old.plane;
+    const auto& b=measured.plane;
+    const auto move=b.o-a.o;
+    const auto turn=(cross(a.x,b.x)+cross(a.y,b.y)+cross(a.z,b.z))*.5;
+    const double distance=norm(move)/measured.width,angle=norm(turn);
+    const bool continuous=dt>=3 && dt<=80 && leadMs>0 &&
+        std::abs(old.width-measured.width)<=.001*measured.width;
+    // Repeated scene images can arrive between distinct positions. Use
+    // the last measured cadence, never assume a fixed repetition count.
+    if(continuous && distance<.0006 && angle<.002) {
+        if(moving && dt<.85*interval) return ahead(leadMs+dt);
+        if(dt>1.5*interval) {moving=false;span=0;}
+        return {};
     }
-    for(auto view:eyes) {
-        view.eye=head*view.eye;
-        int visible=0;
-        for(int marker=0;marker<4;++marker) {
-            V2 previous{};
-            bool inside=true;
-            for(int k=0;k<4;++k) {
-                const auto point=world.point(feature(marker,k));
-                if(view.eye.unrotate(point-view.eye.o).z>=-.05) {inside=false;break;}
-                const auto p=view.project(point);
-                if(p.x<8 || p.x>view.width-8 || p.y<8 || p.y>view.height-8 ||
-                   (k && std::hypot(p.x-previous.x,p.y-previous.y)<60)) {inside=false;break;}
-                previous=p;
-            }
-            visible+=inside;
-        }
-        if(visible<2) {misses=0;return false;}
+    previous=measured;
+    previousMs=timeMs;
+    interval=dt;
+    if(!continuous || distance>.075 || angle>.10 || dot(a.x,b.x)<.99 || dot(a.z,b.z)<.99) {
+        moving=false;
+        span=0;
+        return {};
     }
-    if(misses && time<=lastMiss) return false;
-    if(!misses || time-lastMiss>350) {firstMiss=time;misses=0;}
-    lastMiss=time;
-    return ++misses>=6 && time-firstMiss>=950;
+    // Require consistent direction and speed in two consecutive intervals.
+    // Sum displacements over a short duration to reject timing jitter.
+    moving=span>0 && dot(shift,move)>.8*norm(shift)*norm(move) &&
+        norm(shift*(dt/span)-move)<.6*norm(move)+measured.width*.0005;
+    if(!moving) {
+        shift=move;
+        spin=turn;
+        span=dt;
+        return {};
+    }
+    const double weight=std::min(1.,32/span);
+    shift=shift*weight+move;
+    spin=dot(spin,turn)>.8*norm(spin)*norm(turn) ? spin*weight+turn : turn;
+    span=span*weight+dt;
+    return ahead(leadMs);
+}
+
+Pose BoardMotion::ahead(double leadMs) const {
+    const double fraction=std::min({leadMs/span,40/span,.035*previous.width/norm(shift)});
+    const auto delta=shift*fraction;
+    V3 rotation{};
+    if(norm(spin)>0)
+        rotation=spin*std::min(fraction,.04/norm(spin));
+    return update(previous,{delta.x,delta.y,delta.z,rotation.x,rotation.y,rotation.z,0});
 }
 
 Tags readCorners(const uint8_t* lum,int stride,const Camera& view,const Transform& head,

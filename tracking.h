@@ -14,8 +14,10 @@ struct AnchorTracker {
     bool tick(ID3D11DeviceContext* ctx,bool shown);
     void reset();
     bool hasLocked() const;
+    uint64_t lastSeen() const;
     // No board for a while. Only a slow single-eye scan is running.
     bool idle() const;
+    DWORD pollDelay() const;
     const std::string& url() const;
     PlaybackTarget playback() const;
     const wchar_t* waiting() const;

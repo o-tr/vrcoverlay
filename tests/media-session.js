@@ -1,4 +1,4 @@
-// Observe the standard web Media Session API in the probe's own top page.
+// Observe the standard Media Session API of this WebView's top page only.
 // The platform has no getter or public JS dispatch method for these callbacks.
 (() => {
   "use strict";
@@ -15,13 +15,15 @@
   let afterAd=false;
   let candidate=null;
   let position = null;
+  let pausedMedia = null;
   const update = Object.getOwnPropertyDescriptor(proto, "setPositionState");
   if (update?.value) {
-    Object.defineProperty(proto, "setPositionState", {...update, value:function setPositionState(state) {
+    Object.defineProperty(ms, "setPositionState", {...update, value:function setPositionState(state) {
       const result=Reflect.apply(update.value,this,arguments);
       if (this===ms) {
         position=state && Number.isFinite(state.position) ?
-          {position:state.position, duration:state.duration, rate:state.playbackRate||1, when:performance.now()} : null;
+          {position:state.position,duration:state.duration,rate:state.playbackRate||1,
+           paused:ms.playbackState==="paused",when:performance.now()} : null;
       }
       return result;
     }});
@@ -35,7 +37,7 @@
     }
     return result;
   }
-  Object.defineProperty(proto, "setActionHandler", {...desc, value:setActionHandler});
+  Object.defineProperty(ms, "setActionHandler", {...desc, value:setActionHandler});
 
   const clamp=(x,min,max)=>Math.max(min,Math.min(max,x));
   const sameRate=(a,b)=>Math.abs(a-b)<.001;
@@ -51,52 +53,58 @@
     }
     return false;
   }
-  function restore(s) {
-    if(!s || s.rate===null) return;
-    clearTimeout(s.timer);
-    // Leave a speed selected by the viewer or the site alone.
-    try { if(sameRate(s.video.playbackRate,s.rate)) s.video.playbackRate=1; }
-    catch { s.blocked=true; }
-    s.rate=null;
-  }
   function release(forgetMedia=false) {
-    restore(sync);
     sync=null;
-    if(forgetMedia) candidate=null;
+    if(forgetMedia) {candidate=null;pausedMedia=null;}
   }
-  window.addEventListener("pagehide",()=>release(true));
+  function resetMedia() {
+    position=null;
+    release(true);
+  }
+  window.addEventListener("pagehide",resetMedia);
   for(const event of ["loadstart","emptied"]) window.addEventListener(event,e=>{
-    if(e.target===candidate?.video || e.target===sync?.video) release(true);
+    if(e.target===candidate?.video || e.target===sync?.video || e.target===pausedMedia ||
+       sync?.video===ms || candidate?.video===ms || pausedMedia===ms)
+      resetMedia();
   },true);
-  function adjust(s,error) {
-    if(s.blocked) return false;
-    const desired=1+Math.round(clamp(error*.35,-.05,.05)*100)/100;
-    try {
-      if(!sameRate(s.video.playbackRate,desired)) s.video.playbackRate=desired;
-      s.rate=desired;
-      if(!sameRate(s.video.playbackRate,desired)) {
-        s.blocked=true;
-        restore(s);
-        return false;
-      }
-    } catch { s.blocked=true; restore(s); return false; }
-    // Do not leave a temporary rate behind if host updates stop.
-    clearTimeout(s.timer);
-    s.timer=setTimeout(()=>restore(s),1600);
-    return true;
+  // Prefer the site's published clock. Some sites only register action
+  // handlers. In that case read media state without writing to the element.
+  function playback(now) {
+    const state=ms.playbackState;
+    const published=position && Number.isFinite(position.duration) && position.duration>0;
+    let paused=state==="paused"?true:state==="playing"?false:null;
+    let video;
+    if(!published || paused===null) {
+      video=[...document.querySelectorAll("video")].filter(v=>!v.ended)
+        .sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];
+      if(!video) return null;
+      paused??=video.paused;
+    }
+    if(published) {
+      // A site can change playbackState without publishing a new position.
+      // Freeze the last running clock and exclude paused time on resume.
+      const age=position.paused?0:Math.max(0,now-position.when)/1000;
+      const at=clamp(position.position+position.rate*age,0,position.duration);
+      if(position.paused!==paused) position={...position,position:at,paused,when:now};
+      return {video:ms,currentTime:at,duration:position.duration,playbackRate:position.rate,
+              paused,readyState:4};
+    }
+    return {video,currentTime:video.currentTime,duration:video.duration,playbackRate:video.playbackRate,
+            paused,readyState:video.readyState,seeking:video.seeking,error:video.error};
   }
   function newSync(video) {
     release();
-    return sync={video, rate:null, blocked:false, timer:0, pausedByUs:false,
+    if(pausedMedia!==video) pausedMedia=null;
+    return sync={video,
       lastGoal:null, tick:0, lastJump:-Infinity, lastRequest:0, attempts:0, direction:0, since:0};
   }
 
   Object.defineProperty(window,"__vrcMediaTrial", {value:Object.freeze({
     release,
     adVisible,
-    align(second,motion="sample",sent=0,seekOnly=false,contentSeconds=0) {
-      const v=[...document.querySelectorAll("video")].filter(v=>!v.ended)
-        .sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];
+    align(second,motion="sample",sent=0,contentSeconds=0) {
+      const now=performance.now();
+      const v=playback(now);
       const at=v?.currentTime ?? null;
       const moving=motion==="running" || motion==="coast";
       const latency=sent ? Math.max(0,Date.now()-sent) : 0;
@@ -113,45 +121,36 @@
       }
       if(!v || v.error || !Number.isFinite(at) || !Number.isFinite(v.duration) || v.readyState<2 ||
          v.seeking || latency>500 || !Number.isFinite(second) || second<0 || second>=v.duration) {
-        restore(sync);
         return result("waiting");
       }
-      const now=performance.now();
       // The ad indicator can appear later than the first decoded frames.
       // QR loss releases transport ownership, not the identity of the video.
-      if(contentSeconds || seekOnly || afterAd) {
-        if(candidate?.video!==v) candidate={video:v,since:now};
+      if(contentSeconds || afterAd) {
+        if(candidate?.video!==v.video) candidate={video:v.video,since:now};
         if(now-candidate.since<2000) return ["content",null,null,null,second];
         afterAd=false;
       }
-      const s=sync?.video===v ? sync : newSync(v);
+      const s=sync?.video===v.video ? sync : newSync(v.video);
       const elapsed=(now-s.tick)/1000;
       if(s.lastGoal!==null && (second<s.lastGoal-2 || second>s.lastGoal+elapsed+2)) {
         s.lastJump=-Infinity;
         s.attempts=0;
         s.direction=0;
-        restore(s);
       }
       s.tick=now;
       s.lastGoal=second;
-      if(!sameRate(v.playbackRate,s.rate ?? 1)) {
-        // An asynchronous rate reset by the viewer/site must not be fought
-        // on every poll. Re-enable rate adjustment on a fresh sync session.
-        if(s.rate!==null) s.blocked=true;
-        restore(s);
-        return result("manual-rate");
-      }
-      if(seekOnly || !moving || v.paused || v.readyState<3) restore(s);
+      // The site or viewer owns the playback rate, including on release.
+      if(!sameRate(v.playbackRate,1)) return result("manual-rate");
       // Pause only after several fresh identical QRs. Never auto-resume a
       // manually paused video or infer a pause from loss of the QR clock.
       if(motion==="paused" && !v.paused) {
         if(!handlers.has("pause") || !handlers.has("play")) return result("unavailable");
-        if(!s.pausedByUs) s.pausedByUs=this.invoke("pause")==="called";
-        return result(s.pausedByUs?"pause":"unavailable");
+        if(!pausedMedia && this.invoke("pause")==="called") pausedMedia=v.video;
+        return result(pausedMedia?"pause":"unavailable");
       }
-      if(motion==="running" && s.pausedByUs) {
-        s.pausedByUs=false;
-        if(v.paused) { this.invoke("play"); return result("resume"); }
+      if(motion==="running" && pausedMedia===v.video) {
+        pausedMedia=null;
+        if(v.paused) return result(this.invoke("play")==="called"?"resume":"unavailable");
       }
       if(moving && v.paused) return result("paused");
       if(moving && v.readyState<3) return result("waiting");
@@ -164,17 +163,21 @@
       // Ignore the first few frames during a seek. Confirm the landing by
       // reading the player rather than assuming it honored the exact target.
       if(sinceJump<450) return result(moving?"settling":"cooldown");
-      const coarse=magnitude>5 || (moving && magnitude>1.20 && stable) ||
-                   (motion==="paused" && magnitude>1.25 && !s.attempts);
+      if(magnitude<=1) {
+        // Do not rearm retries on jitter around the one-second boundary.
+        if(magnitude<=.5) s.attempts=0;
+        s.direction=0;
+        return result("aligned");
+      }
+      const coarse=magnitude>5 || !moving || stable;
       // Give a small miss more time before repeating a seek. In players
       // snapping to adjacent keyframes this reduces landing twice on one.
       const retryDelay=magnitude<1.7 ? 2000 : 1500;
       const retry=s.attempts===0 || (moving && s.attempts===1 && sinceJump>=retryDelay) ||
                   (magnitude>5 && sinceJump>=5000 && s.attempts<3);
       if(coarse && retry) {
-        restore(s);
         // A service may land before the requested keyframe. Allow one
-        // measured follow-up, then let small rate changes close the gap.
+        // measured follow-up while the error still exceeds one second.
         // Calculate the previous landing error against the actual request,
         // so a refinement of the QR clock cannot count as a missed seek.
         const miss=s.attempts && moving ? s.lastRequest+sinceJump/1000-at : 0;
@@ -189,23 +192,7 @@
         s.direction=0;
         return result(this.invoke(action,action==="seekto"?requested:Math.abs(requested-at)),requested);
       }
-      if(magnitude>5) return result("cooldown");
-      if(!moving) return result("aligned");
-      if(seekOnly) {
-        // QR measurement noise near 1.2 s must not rearm the retry budget.
-        // A real jump resets it separately, even if the site ignored a seek.
-        if(magnitude<=.5) s.attempts=0;
-        return result("aligned");
-      }
-      if(magnitude<=(s.rate===null ? .15 : .075)) {
-        restore(s);
-        s.attempts=0;
-        s.direction=0;
-        return result("aligned");
-      }
-      if(!stable) { restore(s); return result("measuring"); }
-      if(coarse && s.attempts===1 && sinceJump<retryDelay) return result("settling");
-      return result(adjust(s,error)?"adjusting":"limited");
+      return result(coarse?"cooldown":"measuring");
     },
     state() {
       return {

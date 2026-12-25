@@ -1,5 +1,6 @@
 #include "anchor.h"
 #include "scene-bounds.h"
+#include "scene-input.h"
 #include "playback-clock.h"
 #include <ReadBarcode.h>
 #include <BitMatrix.h>
@@ -499,6 +500,81 @@ void sceneBounds() {
     }
 }
 
+void inputInterruptions() {
+    using namespace scene_feed;
+    constexpr Millis start=10000;
+    RenderDemand render;
+    for(auto t=start;t<start+20000;t+=1100) {
+        require(!render.update(t,false,true),"new idle scan forced rendering");
+        require(!render.update(t+100,true,true),"healthy idle scan forced rendering");
+    }
+    constexpr auto gap=start+21000, request=gap+RenderDemand::delay+1;
+    require(!render.update(gap,false,false),"first missed frame forced rendering");
+    require(!render.update(request-1,false,false),"transient gap forced rendering");
+    require(render.update(request,false,false),"direct mode did not request rendering");
+    require(render.update(request+16,true,false),"dropped request immediately after recovery");
+    require(render.update(request+1000,true,false),"active stream oscillated");
+    auto check=request+RenderDemand::recheck+1;
+    require(!render.update(check,true,false),"never rechecked normal rendering");
+    require(!render.update(check+16,false,false) && !render.update(check+32,true,false),
+            "did not return to normal rendering");
+    auto idle=check+5000;
+    require(!render.update(idle,false,true) && render.update(idle+400,false,true),
+            "idle scan could not wake direct mode");
+    require(!render.update(idle+500,true,true),"held render request between idle scans");
+    auto fail=idle+1500;
+    require(!render.update(fail,false,false) && render.update(fail+400,false,false),
+            "second interruption did not recover");
+    fail+=400+timeout+1;
+    require(!render.update(fail,false,false),"ineffective request never expired");
+    require(!render.update(fail+RenderDemand::retry-1,false,false),"no failure backoff");
+    require(!render.update(fail+RenderDemand::retry,false,false) &&
+            render.update(fail+RenderDemand::retry+400,false,false),"failed request never retried");
+    render.failed(fail+RenderDemand::retry+401);
+    require(!render.active(),"partial acquisition left rendering active");
+    require(inputState(start,0,true,true)==InputState::waiting,"no frame became a lock");
+    require(inputState(start+timeout,start,true,true)==InputState::live,"normal pair timed out early");
+    require(inputState(start+timeout+1,start,true,true)==InputState::holding,"short gap hid the anchor");
+    require(inputState(start+4000,start+3995,true,true)==InputState::live,"fresh input did not recover");
+    require(inputState(start+4000,start,false,true)==InputState::lost,"kept a disconnected source");
+    require(inputState(start+4000,start,true,false)==InputState::lost,"showed a stale candidate");
+    require(inputState(start+holdLimit,start,true,true)==InputState::holding,"hold ended too soon");
+    require(inputState(start+holdLimit+1,start,true,true)==InputState::lost,"stale anchor never expired");
+    require(!recent(start,start+1,timeout),"future sample treated as current");
+}
+
+void motionForecast() {
+    BoardMotion motion;
+    auto pose=[](double x,double yaw=0.) {
+        return Pose{{{x,1.4,-2},{cos(yaw),0,-sin(yaw)},{0,1,0},{sin(yaw),0,cos(yaw)}},2.8};
+    };
+    require(!motion.predict(pose(0),1000,22),"first sample extrapolated");
+    require(!motion.predict(pose(.01),1010,22),"single movement extrapolated");
+    auto predicted=motion.predict(pose(.02),1020,22);
+    require(predicted && std::abs(predicted->plane.o.x-.042)<1e-9,"constant motion lagged");
+    BoardMotion repeated;
+    repeated.predict(pose(0),1000,10);
+    repeated.predict(pose(.03),1030,10);
+    repeated.predict(pose(.03),1040,10);
+    repeated.predict(pose(.03),1050,10);
+    auto next=repeated.predict(pose(.06),1060,10);
+    auto duplicate=repeated.predict(pose(.06),1070,10);
+    require(next && duplicate && std::abs(next->plane.o.x-.07)<1e-8 &&
+            std::abs(duplicate->plane.o.x-.08)<1e-8,"repeated frames broke motion");
+    require(!repeated.predict(pose(.06),1090,10),"motion continued after missed update");
+    require(!motion.predict(pose(.01),1030,22),"overshot reversal");
+    require(!motion.predict(pose(.01),1040,22),"overshot stop");
+    require(!motion.predict(pose(.0104),1050,22),"amplified jitter");
+    require(!motion.predict(pose(1),1060,22),"extrapolated teleport");
+    require(!motion.predict(pose(1.02),1070,22),"reused velocity after jump");
+    require(!motion.predict(pose(1.04),1200,22),"reused velocity after gap");
+    motion.predict(pose(1.09,.01),1210,200);
+    auto turn=motion.predict(pose(1.14,.02),1220,200);
+    require(turn && norm(turn->plane.o-pose(1.14).plane.o)<=.035*turn->width+1e-8 &&
+            turn->plane.z.x>.03 && turn->plane.z.x<.061 &&
+            std::abs(dot(turn->plane.z,turn->plane.x))<1e-9,"unbounded or skewed forecast");
+}
+
 // The first capture has a center and one corner. All later views have
 // one corner apiece. The rays must be transformed with each capture pose.
 void continuousTracking() {
@@ -524,19 +600,18 @@ void continuousTracking() {
         }
         return obs;
     };
-    BoardVisibility visibility;
-    for(int t=0;t<2000;t+=100) {
-        require(!visibility.lost(eyes,head(1.4),world,t,false),"turning away lost the anchor");
-    }
-    for(int t=2000;t<3000;t+=100)
-        require(!visibility.lost(eyes,head(0),world,t,false),"short occlusion lost the anchor");
-    require(!visibility.lost(eyes,head(0),world,3000,true),"one visible marker lost the anchor");
-    for(int t=3100;t<4100;t+=100)
-        require(!visibility.lost(eyes,head(0),world,t,false),"stale misses counted after a marker");
-    require(!visibility.lost(eyes,head(0),world,4600,false),"gap counted as blank observations");
-    bool lost=false;
-    for(int t=4700;t<=5700;t+=100) lost=visibility.lost(eyes,head(0),world,t,false);
-    require(lost,"absent board remained in the center of the view");
+    BoardVisibility visibility{1000};
+    require(!visibility.expired(10999),"short occlusion lost the anchor");
+    require(visibility.expired(11000),"missing QR did not expire without new frames");
+    visibility.observe(10000,page,capture(head(0),world,0,true),false);
+    require(!visibility.expired(19999),"one visible marker lost the anchor");
+    visibility.observe(16000,page,{},true);
+    require(!visibility.expired(25999),"known center did not renew the anchor");
+    visibility.observe(11000,page,{},true);
+    require(!visibility.expired(25999),"old input shortened the timeout");
+    visibility.observe(22000,page,capture(head(0),world,2),false);
+    visibility.observe(23000,"https://example.org/watch/4321",capture(head(0),world,1,true),false);
+    require(visibility.expired(26000),"unmatched markers kept an old anchor alive");
     CornerHistory track;
     auto right=head(-.28),left=head(.31);
     auto first=capture(right,world,2,true);
@@ -567,6 +642,15 @@ void continuousTracking() {
         worst=std::max(worst,norm(result->pose.plane.o-world.plane.o));
     }
     require(worst<1e-6,"head motion moved the world anchor");
+    // A fresh complete frame takes priority even when a small translation
+    // would still fit the reprojection tolerance of the old pose.
+    auto shifted=world;
+    shifted.plane.o.x+=.006;
+    auto stereo=capture(right,shifted,0,true);
+    auto other=capture(right,shifted,1,true);
+    for(int i=0;i<2;++i) stereo[i].push_back(other[i].front());
+    auto update=track.observe(eyes,right,stereo,3020,&world);
+    require(update && norm(update->pose.plane.o-shifted.plane.o)<.0001,"fresh pose averaged with history");
     auto moved=world;
     moved.plane.o=moved.plane.o+V3{.18,-.09,-.15};
     auto single=capture(right,moved,1,true);
@@ -620,7 +704,9 @@ int main(int argc,char** argv) try {
     layoutPositions();
     smallMovieTracking();
     sceneBounds();
+    inputInterruptions();
     continuousTracking();
+    motionForecast();
     playerOverlay();
     movedBoard();
     movieFrames();

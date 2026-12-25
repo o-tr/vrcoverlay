@@ -173,6 +173,18 @@ struct Player : WindowCapture {
 
 // Sleep until the next poll, but handle window messages immediately.
 void waitInput(DWORD ms) {
+    // Coarse Windows timeouts can add a whole VR frame at each handoff.
+    // This timer only affects the viewer and is idle between active scans.
+    if(ms<10) {
+        static handle timer{CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                 TIMER_MODIFY_STATE|SYNCHRONIZE)};
+        LARGE_INTEGER due{};
+        due.QuadPart=-10000LL*ms;
+        if(timer && SetWaitableTimer(timer.get(),&due,0,nullptr,nullptr,FALSE)) {
+            HANDLE h=timer.get();
+            if(MsgWaitForMultipleObjectsEx(1,&h,16,QS_ALLINPUT,MWMO_INPUTAVAILABLE)!=WAIT_FAILED) return;
+        }
+    }
     MsgWaitForMultipleObjectsEx(0,nullptr,ms,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
 }
 
@@ -216,16 +228,16 @@ int wmain(int argc,wchar_t** argv) try {
     GetModuleFileNameW(nullptr,path,MAX_PATH);
     const auto appDir=fs::path(path).parent_path();
     fs::path patterns=appDir/L"url-patterns.txt";
-    bool seekOnly=false,probe=false,fixed=false,noPreview=false,exitWithScene=false;
+    bool probe=false,fixed=false,noPreview=false,exitWithScene=false;
     int contentSeconds=0;
-    ULONGLONG playerTimeout=300;
+    ULONGLONG playerTimeout=60;
     double boardWidth=0;
     Crop crop;
     for(int i=1;i<argc;++i) {
         std::wstring arg=argv[i];
         if(arg==L"--probe") probe=true;
         else if(arg==L"--qr-patterns" && i+1<argc) patterns=argv[++i];
-        else if(arg==L"--seek-only") seekOnly=true;
+        else if(arg==L"--seek-only") continue; // Accepted for existing shortcuts. All sync uses seeks.
         else if(arg==L"--content-seconds" && i+1<argc) {
             const std::wstring value=argv[++i];
             if(value.empty() || value.size()>6 || value.find_first_not_of(L"0123456789")!=value.npos) return 2;
@@ -286,7 +298,7 @@ int wmain(int argc,wchar_t** argv) try {
     Probe stats;
     auto start=GetTickCount64(), next=start;
     unsigned frames=0;
-    ULONGLONG nextTitle=0,lastReady=start,nextHidden=0;
+    ULONGLONG nextTitle=0,lastQr=start,nextHidden=0;
     bool quit=false,previewShown=true;
     auto closePlayer=[&] {
         overlay.visible(false);
@@ -357,13 +369,23 @@ int wmain(int argc,wchar_t** argv) try {
             ready=tracker.tick(ctx.get(),overlay.shown);
             const auto& url=tracker.url();
             if(ready && player && playingUrl!=url) closePlayer();
-            // A finished movie or a viewer who left would otherwise keep a
-            // browser decoding video for the rest of the session. Never
-            // close it while its window is in use, for example for a login.
-            if(ready || (player && !player->web.hidden)) lastReady=now;
-            if(player && playerTimeout && now>lastReady+playerTimeout*1000) {
-                std::wcout<<L"Closing idle player"<<std::endl;
+            // Both deadlines start at the last matching QR, including a
+            // single corner. The separate login view has no QR lifetime.
+            if(ready) lastQr=tracker.lastSeen();
+            if(player && playerTimeout && now>=lastQr+playerTimeout*1000) {
+                std::wcout<<L"Closing idle player missing_ms="<<now-lastQr<<std::endl;
                 closePlayer();
+            }
+            if(player && player->web.qrMuted==ready) {
+                if(!ready) overlay.visible(false);
+                if(!player->web.muteForMissingQr(!ready)) {
+                    std::wcout<<L"Closing player: WebView audio control unavailable"<<std::endl;
+                    closePlayer();
+                } else if(ready) preview.waitText(L"");
+                else {
+                    std::wcout<<L"Player: hidden missing_ms="<<now-lastQr<<std::endl;
+                    preview.waitText(L"QR を再検出するまで映像と音声をオフにしています",false);
+                }
             }
             if(!player) {
                 if(!ready) preview.waitText(tracker.waiting());
@@ -373,7 +395,6 @@ int wmain(int argc,wchar_t** argv) try {
                     std::wstring page(url.begin(),url.end());
                     auto nextPlayer=std::make_unique<Player>();
                     auto& web=nextPlayer->web;
-                    web.seekOnly=seekOnly;
                     web.contentSeconds=contentSeconds;
                     if(page==localTest::page || page==L"https://qr.vrcoverlay.test/showcase.html")
                         localTest::prepare(web,appDir);
@@ -382,7 +403,7 @@ int wmain(int argc,wchar_t** argv) try {
                     player=std::move(nextPlayer);
                     size=player->size;
                     playingUrl=url;
-                    openedAt=lastReady=GetTickCount64();
+                    openedAt=GetTickCount64();
                     preview.waitText(L"");
                     fitPreview(wnd,output);
                     continue;
@@ -401,7 +422,7 @@ int wmain(int argc,wchar_t** argv) try {
             waitInput(!scenePid ? 250 : tracker.idle() ? 100 : 16);
             continue;
         }
-        const bool showPreview=preview.visible();
+        const bool showPreview=ready && preview.visible();
         if(showPreview && !previewShown && overlay.texture) {
             // Nothing was drawn while hidden, and a paused video has no new frame.
             Texture back;
@@ -417,7 +438,7 @@ int wmain(int argc,wchar_t** argv) try {
             // A paused or static player may have no new capture on reacquisition.
             if(ready && !overlay.shown && overlay.texture) overlay.present(ctx.get());
             // The pool holds two frames, so this cannot lose 60 fps video.
-            waitInput(10);
+            waitInput(tracker.pollDelay());
             continue;
         }
         if(auto latest=player->pool.TryGetNextFrame()) frame=std::move(latest);
@@ -443,7 +464,7 @@ int wmain(int argc,wchar_t** argv) try {
         auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         check_hresult(access->GetInterface(IID_PPV_ARGS(src.put())));
         D3D11_BOX box{UINT(r.left),UINT(r.top),0,UINT(r.right),UINT(r.bottom),1};
-        const bool draw=showPreview || probe;
+        const bool draw=showPreview || (ready && probe);
         if(draw) {
             check_hresult(swap->GetBuffer(0,IID_PPV_ARGS(back.put())));
             ctx->CopySubresourceRegion(back.get(),0,0,0,0,src.get(),0,&box);
@@ -452,11 +473,15 @@ int wmain(int argc,wchar_t** argv) try {
         // showing the overlay so the last pre-loss frame cannot flash.
         overlay.update(dev.get(),ctx.get(),src.get(),box);
         if(ready) overlay.present(ctx.get());
-        if(probe && now>=next) {
+        if(probe && draw && now>=next) {
             stats.measure(dev.get(),ctx.get(),back.get(),out.Width,out.Height);
             next=now+300;
         }
-        if(draw) check_hresult(swap->Present(1,0));
+        if(draw) {
+            // Desktop refresh must not pace the independent VR tracker.
+            auto result=swap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
+            if(result!=DXGI_ERROR_WAS_STILL_DRAWING) check_hresult(result);
+        }
         ++frames;
     }
     if(probe && (!tracker.hasLocked() || !player)) {

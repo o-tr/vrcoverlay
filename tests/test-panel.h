@@ -51,10 +51,10 @@ struct Panel {
         ctx->CopyResource(frame.Get(),display);
         mutex->ReleaseSync(1);
     }
-    void sample(ID3D11DeviceContext* ctx,ID3D11Texture2D* local) {
-        if(mutex->AcquireSync(1,0)!=S_OK) return;
+    bool sample(ID3D11DeviceContext* ctx,ID3D11Texture2D* local) {
+        if(mutex->AcquireSync(1,0)!=S_OK) return false;
         ctx->CopyResource(local,frame.Get());
-        mutex->ReleaseSync(0);
+        return mutex->ReleaseSync(0)==S_OK;
     }
 };
 }

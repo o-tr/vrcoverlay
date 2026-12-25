@@ -23,6 +23,10 @@ struct Ruler {
     Batch queue[capacity];
     int front{},queued{};
     std::vector<double> errors[2];
+    // Optional signed offsets for a moving synthetic scene.
+    struct Edge {int time,eye; bool vertical,reverse; double delta;};
+    bool recordEdges=false;
+    std::vector<Edge> edges;
     int frames{},incomplete[2]{},seen[2]{},outliers[2]{};
     double worst[2]{};
     int time{},peakTime[2]{};
@@ -61,6 +65,7 @@ struct Ruler {
                     const double zero=(sx*syy-sxy*sy)/(n*syy-sy*sy);
                     const auto offset=std::abs(i-zero);
                     errors[eye].push_back(offset);
+                    if(recordEdges) edges.push_back({time,eye,vertical,reverse,reverse?zero-i:i-zero});
                     if(offset>worst[eye]) {worst[eye]=offset;peakTime[eye]=time;}
                 } else if(n>=6 && first>last) ++incomplete[eye];
                 break;

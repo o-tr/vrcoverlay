@@ -220,6 +220,7 @@ struct AnchorTracker::Impl {
     CornerHistory history;
     BoardVisibility visibility;
     BoardMotion movement;
+    BoardStability stability;
     std::optional<Pose> forecast;
     double frameMs{},previousReadMs{},intervalMs{},decodeMs{};
     std::optional<Pose> candidate,lock;
@@ -276,6 +277,7 @@ struct AnchorTracker::Impl {
         previousReadMs=intervalMs=0;
         fastUntil=0;
         movement={};
+        stability={};
         if(forecast) {forecast.reset();dirty=true;}
         candidate.reset();
         candidateUrl.clear();
@@ -563,6 +565,8 @@ struct AnchorTracker::Impl {
             }
         }
         if(!reading.stable) {
+            stability={};
+            if(forecast) {forecast.reset();dirty=true;}
             candidate.reset();
             candidateUrl.clear();
             if(!lock) return;
@@ -638,17 +642,21 @@ struct AnchorTracker::Impl {
                 next=movement.predict(fit->pose,reading.receivedMs,std::max(period,.5*period+age));
             else movement={};
         } else movement={};
-        const bool moved=lock && (norm(lock->plane.o-fit->pose.plane.o)>.003*lock->width ||
-            dot(lock->plane.z,fit->pose.plane.z)<.99998 || dot(lock->plane.x,fit->pose.plane.x)<.99998);
-        if(reliable && (moved || next)) {
-            fastUntil=now+600;
-            nextCapture=now;
-        }
-        if(!lock || (!fixed && (moved || next || forecast))) {
+        if(!lock) {
             lock=fit->pose;
-            forecast=next;
-            if(forecast) ++predicted;
             dirty=true;
+        } else if(!fixed) {
+            auto placement=stability.select(*lock,fit->pose,next,reading.receivedMs,reading.head);
+            if(placement) {
+                lock=placement->measured;
+                forecast=placement->forecast;
+                if(forecast) ++predicted;
+                dirty=true;
+                if(reliable) {fastUntil=now+600;nextCapture=now;}
+            } else if(forecast) {
+                forecast.reset();
+                dirty=true;
+            }
         }
         if(now>=nextLog) {
             const auto c=lock->plane.o;

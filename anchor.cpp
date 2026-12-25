@@ -567,6 +567,54 @@ Pose BoardMotion::ahead(double leadMs) const {
     return update(previous,{delta.x,delta.y,delta.z,rotation.x,rotation.y,rotation.z,0});
 }
 
+std::optional<BoardStability::Placement> BoardStability::select(const Pose& locked,const Pose& sample,
+                                                              std::optional<Pose> prediction,double timeMs,
+                                                              const Transform& head) {
+    // Express both translation and rotation as fractions of screen width.
+    // Measure against the displayed anchor, not the preceding sample, so a
+    // slow intentional movement can still leave the stationary region.
+    auto change=[&](const Pose& p) {
+        return std::max({norm(p.plane.o-locked.plane.o)/locked.width,
+                         .5*norm(p.plane.x-locked.plane.x),.5*norm(p.plane.z-locked.plane.z),
+                         .5*std::abs(p.width/locked.width-1)});
+    };
+    const auto dt=timeMs-lastMs;
+    lastMs=timeMs;
+    const bool continuous=average.width>0 && dt>0 && dt<=150;
+    if(!continuous) {average=locked;following=false;settleUntil=0;}
+    const auto delta=change(sample);
+    // A small timing difference between a submitted pair of eyes and its
+    // head pose can imitate board motion. Widen the gate in proportion to
+    // the movement of the viewing ray at the depth of this screen.
+    const auto turn=std::max(norm(head.z-lastHead.z),norm(head.x-lastHead.x));
+    const auto travel=norm(head.o-lastHead.o)+turn*norm(locked.plane.o-head.o);
+    lastHead=head;
+    const double extra=continuous?std::min(.0055,2*travel/locked.width):.0055;
+    following=delta>=.0035+extra || (prediction && following);
+    if(following) settleUntil=timeMs+60;
+    if(following || timeMs<settleUntil) {
+        // Pass the last few real measurements through after a reversal
+        // or stop, even across duplicate frames. Never extend the forecast
+        // during this grace period.
+        average=sample;
+        if(!following && delta<.0001) return {};
+        return Placement{sample,following?prediction:std::nullopt};
+    }
+    // Smooth only small corrections. A time-based weight works across scan
+    // rates. Rebuild an orthonormal frame before passing it to SteamVR.
+    const double weight=1-std::exp(-(continuous?std::min(dt,45.):20.)/55.);
+    auto blend=[&](V3 a,V3 b){return a+(b-a)*weight;};
+    auto& a=average.plane;
+    const auto& b=sample.plane;
+    a.o=blend(a.o,b.o);
+    a.x=unit(blend(a.x,b.x));
+    a.z=unit(cross(a.x,blend(a.y,b.y)));
+    a.y=cross(a.z,a.x);
+    average.width=std::lerp(average.width,sample.width,weight);
+    if(change(average)<.0025+.25*extra) return {};
+    return Placement{average,{}};
+}
+
 Tags readCorners(const uint8_t* lum,int stride,const Camera& view,const Transform& head,
                  const Pose& world,const std::string& lockedUrl) {
     Tags result;

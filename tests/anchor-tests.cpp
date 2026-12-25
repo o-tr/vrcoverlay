@@ -575,6 +575,82 @@ void motionForecast() {
             std::abs(dot(turn->plane.z,turn->plane.x))<1e-9,"unbounded or skewed forecast");
 }
 
+void screenStability() {
+    for(double width:{1.6,7.96209,15.}) {
+        auto pose=[=](double dx,double yaw=0.,double dy=0.) {
+            return Pose{{{dx*width,1.6+dy*width,-1.2*width},
+                         {cos(yaw),0,-sin(yaw)},{0,1,0},{sin(yaw),0,cos(yaw)}},width};
+        };
+        const auto base=pose(0);
+        BoardMotion motion;
+        BoardStability stability;
+        int forecasts=0;
+        double now=1000;
+        // Slight capture-pose skew during head motion can look like a
+        // consistent translation for a few frames, even at very low RMS.
+        for(int i=0;i<300;++i) {
+            now+=i%3==0?22:14;
+            const double angle=.06*sin(.028*i);
+            Transform head{{0,1.6,0},{cos(angle),0,-sin(angle)},{0,1,0},{sin(angle),0,cos(angle)}};
+            auto sample=pose(.0024*sin(.45*i),.0058*cos(.36*i),.0015*sin(.53*i));
+            if(i%50==1 && std::abs(cos(.028*i))>.7) sample=pose(.005,.009);
+            auto next=motion.predict(sample,now,18);
+            if(next) ++forecasts;
+            require(!stability.select(base,sample,next,now,head),"Stationary screen moved with head jitter");
+        }
+        require(forecasts>0,"No spurious forecasts exercised");
+        std::cout<<"Stationary width="<<width<<"m suppressed forecasts="<<forecasts<<"/300\n";
+        auto locked=base;
+        motion={};
+        for(int i=0;i<22;++i) {
+            now+=16;
+            auto sample=pose(.002*i);
+            auto next=motion.predict(sample,now,16);
+            auto result=stability.select(locked,sample,next,now,{});
+            if(result) locked=result->measured;
+            if(i>=2) require(result && result->forecast &&
+                norm(result->forecast->plane.o-pose(.002*(i+1)).plane.o)<1e-8,
+                "Steady walking incurred extra smoothing latency");
+        }
+        now+=16;
+        // Last step slows enough that the velocity estimate is discarded.
+        auto stop=pose(.0428);
+        auto finalStep=stability.select(locked,stop,motion.predict(stop,now,16),now,{});
+        require(finalStep && !finalStep->forecast && norm(finalStep->measured.plane.o-stop.plane.o)<1e-9,
+                "Dead band pinned the last partial step");
+        locked=finalStep->measured;
+        now+=16;
+        require(!stability.select(locked,locked,motion.predict(locked,now,16),now,{}),
+                "Position changed at rest");
+        now+=16;
+        auto rest=stability.select(locked,pose(.043),{},now,{});
+        require(rest && !rest->forecast && norm(rest->measured.plane.o-pose(.043).plane.o)<1e-9,
+                "Duplicate frames pinned the last small step");
+        locked=rest->measured;
+        now+=65;
+        require(!stability.select(locked,pose(.042),pose(.041),now,{}),"Movement grace never expired");
+        auto jump=pose(.6,.18);
+        auto result=stability.select(locked,jump,{},now+16,{});
+        require(result && !result->forecast && norm(result->measured.plane.o-jump.plane.o)<1e-9,
+                "Teleport was smoothed");
+        // An isolated disturbance is rejected. Sustained small changes in
+        // both translation and rotation must eventually move the screen.
+        stability={};
+        require(!stability.select(base,pose(.006,.012),{},1000,{}),"Small outlier moved screen");
+        require(!stability.select(base,base,{},1020,{}),"Outlier changed next position");
+        locked=base;
+        for(int i=1;i<=80;++i) {
+            auto slow=pose(i*.0003,i*.00055);
+            auto step=stability.select(locked,slow,{},1020+20*i,{});
+            if(step) locked=step->measured;
+            require(norm(locked.plane.o-slow.plane.o)<.004*width &&
+                    norm(locked.plane.z-slow.plane.z)<.008,"Slow movement was lost");
+            require(std::abs(dot(locked.plane.x,locked.plane.z))<1e-9 &&
+                    std::abs(norm(locked.plane.y)-1)<1e-9,"Blended frame was skewed");
+        }
+    }
+}
+
 // The first capture has a center and one corner. All later views have
 // one corner apiece. The rays must be transformed with each capture pose.
 void continuousTracking() {
@@ -707,6 +783,7 @@ int main(int argc,char** argv) try {
     inputInterruptions();
     continuousTracking();
     motionForecast();
+    screenStability();
     playerOverlay();
     movedBoard();
     movieFrames();

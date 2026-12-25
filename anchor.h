@@ -167,6 +167,19 @@ class BoardMotion {
 public:
     std::optional<Pose> predict(const Pose& measured,double timeMs,double leadMs);
 };
+
+// Stabilize the screen in standing space, never the headset pose. Raw
+// observations still feed the motion estimator to avoid delaying a start.
+class BoardStability {
+    Pose average{};
+    Transform lastHead{};
+    double lastMs{},settleUntil{};
+    bool following=false;
+public:
+    struct Placement {Pose measured; std::optional<Pose> forecast;};
+    std::optional<Placement> select(const Pose& locked,const Pose& sample,
+                                    std::optional<Pose> prediction,double timeMs,const Transform& head);
+};
 std::optional<Region> boardRegion(const Camera& view,const Transform& head,const Pose& world);
 std::vector<uint32_t> board(int second,const std::string& url); // BGRA, top down
 void writeBitmap(const std::wstring& path,int width,int height,const uint32_t* bgra);

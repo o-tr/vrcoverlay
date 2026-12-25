@@ -3,7 +3,11 @@ import { playbackUrl, clock, duration } from '../shared/format.mjs';
 const byId = id => document.getElementById(id);
 const form = byId('form');
 const source = byId('source');
+const timing = byId('timing');
 const length = byId('length');
+const info = byId('info');
+const note = byId('lookup-note');
+const retry = byId('retry');
 const fields = byId('fields');
 const diagram = byId('diagram');
 const preview = byId('preview');
@@ -50,13 +54,17 @@ function illustrate() {
   symbol(86, 26, 41);
 }
 
-async function request(path, data) {
+async function request(path, data, signal) {
   const options = data ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
   } : {};
-  const res = await fetch(path, { ...options, signal: AbortSignal.timeout(20000) });
+  const timeout = AbortSignal.timeout(20000);
+  const res = await fetch(path, { ...options, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   const response = await res.json();
-  if (!res.ok) throw new Error(response.error || 'リクエストを処理できませんでした。', { cause: res.status });
+  if (!res.ok) {
+    const message = response.error || 'リクエストを処理できませんでした。';
+    throw new Error(message, { cause: { status: res.status, seconds: response.seconds, title: response.title } });
+  }
   return response;
 }
 
@@ -76,24 +84,46 @@ function setJob(key) {
   history.replaceState(history.state, '', url);
 }
 
-function clear() {
-  setJob(null);
+function clearErrors() {
   error.hidden = true;
   for (const input of [source, length]) input.removeAttribute('aria-invalid');
+}
+
+function resetMovie() {
+  setJob(null);
+  clearErrors();
+  info.hidden = timing.hidden = retry.hidden = progress.hidden = true;
+  length.value = note.textContent = '';
+  status.textContent = '仕上がりイメージ';
   if (result.hidden) return;
   preview.pause();
   preview.removeAttribute('src');
   preview.load();
   preview.hidden = result.hidden = true;
   diagram.hidden = false;
-  status.textContent = '仕上がりイメージ';
   showFormat();
   movie.value = '';
   byId('copied').textContent = '';
 }
 
+function showInfo({ title, seconds }) {
+  byId('title').textContent = title || '';
+  byId('duration').textContent = seconds ? clock(seconds) : '';
+  byId('runtime').hidden = !seconds;
+  info.hidden = !title && !seconds;
+}
+
+function showSavedInfo(job, details) {
+  showInfo(details);
+  if (details.seconds && details.seconds !== job.seconds) {
+    note.textContent = '保存済みのQR動画の長さ（' + clock(job.seconds) + '）は本編と異なります。';
+  }
+}
+
 function ready(job) {
-  length.value = clock(job.seconds);
+  setJob(null);
+  timing.hidden = true;
+  if (job.title || job.contentSeconds) showSavedInfo(job, { title: job.title, seconds: job.contentSeconds });
   movie.value = job.movieUrl;
   preview.src = job.movieUrl;
   preview.hidden = result.hidden = false;
@@ -107,7 +137,78 @@ function ready(job) {
   if (result.getBoundingClientRect().bottom > innerHeight) result.scrollIntoView({ block: 'nearest' });
 }
 
-form.addEventListener('input', clear);
+let selectedUrl;
+let timer;
+let checking;
+
+function showDuration({ title, seconds }) {
+  showInfo({ title, seconds });
+  timing.hidden = false;
+  byId('manual').hidden = length.readOnly = Boolean(seconds);
+  length.value = seconds ? clock(seconds) : '';
+  byId('create').disabled = seconds > config.maxSeconds;
+  if (seconds > config.maxSeconds) {
+    showError('本編の長さが作成できる上限（' + clock(config.maxSeconds) + '）を超えています。');
+  }
+}
+
+function sourceChanged() {
+  const url = playbackUrl(source.value, config.patterns);
+  if (url && url === selectedUrl) return;
+  clearTimeout(timer);
+  checking?.abort();
+  checking = null;
+  resetMovie();
+  selectedUrl = url;
+  if (url) {
+    note.textContent = '作成済みの動画を確認中…';
+    timer = setTimeout(checkSource, 350);
+  } else if (source.value) {
+    timer = setTimeout(() => showError('対応する形式の作品URLを入力してください。'), 700);
+  }
+}
+
+async function checkSource() {
+  clearTimeout(timer);
+  if (fields.disabled || checking || !timing.hidden || !result.hidden) return;
+  if (!selectedUrl) return showError('対応する形式の作品URLを入力してください。', source);
+  clearErrors();
+  retry.hidden = true;
+  note.textContent = '作成済みの動画を確認中…';
+  checking = new AbortController();
+  const { signal } = checking;
+  try {
+    const job = await request('/api/lookup', { url: selectedUrl }, signal);
+    if (signal.aborted) return;
+    note.textContent = '';
+    if (job.state === 'ready') {
+      ready(job);
+      if (job.fetchMetadata) {
+        // The link stays usable even if the provider is slow or unavailable.
+        const details = await request('/api/metadata', { url: selectedUrl }, signal).catch(() => null);
+        if (!signal.aborted && details) showSavedInfo(job, details);
+      }
+    } else if (job.state === 'missing') showDuration(job);
+    else await track({ job, signal });
+  } catch (e) {
+    if (signal.aborted) return;
+    note.textContent = '';
+    retry.hidden = false;
+    showError(e.constructor === Error ? e.message : '動画を確認できませんでした。もう一度お試しください。');
+  } finally {
+    if (!signal.aborted) checking = null;
+  }
+}
+
+source.addEventListener('input', sourceChanged);
+source.addEventListener('change', () => {
+  if (selectedUrl) {
+    source.value = selectedUrl;
+    checkSource();
+  }
+});
+retry.addEventListener('click', checkSource);
+length.addEventListener('input', clearErrors);
 byId('copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(movie.value);
@@ -122,28 +223,29 @@ byId('copy').addEventListener('click', async () => {
 async function submit(event) {
   event.preventDefault();
   if (fields.disabled) return;
-  clear();
-  const url = playbackUrl(source.value, config.patterns);
-  if (!url) return showError('許可された形式の作品URLを入力してください。', source);
-  source.value = url;
-  const seconds = length.value.trim() ? duration(length.value) : undefined;
-  if (seconds !== undefined && (!seconds || seconds > config.maxSeconds)) {
+  sourceChanged();
+  if (timing.hidden) return checkSource();
+  clearErrors();
+  const seconds = duration(length.value);
+  if (!seconds || seconds > config.maxSeconds) {
     return showError('長さを1秒から' + clock(config.maxSeconds) + 'までで指定してください。', length);
   }
-  if (seconds) length.value = clock(seconds);
-  await track({ url, seconds });
+  source.value = selectedUrl;
+  length.value = clock(seconds);
+  await track({ input: { url: selectedUrl, seconds } });
 }
 
-async function track(input, key) {
-  fields.disabled = true;
-  byId('create-label').textContent = '作成中…';
+async function track({ input, key, job, signal }) {
+  // When a lookup joins someone else's job the URL stays editable.
+  fields.disabled = !signal;
+  if (input) byId('create-label').textContent = '作成中…';
   status.textContent = key ? '作成状況を確認中' : '作成済みの動画を確認中';
   progress.hidden = false;
   progress.value = 0;
   try {
-    let job = key ? await request('/api/jobs/' + key) : await request('/api/jobs', input);
+    job ??= key ? await request('/api/jobs/' + key) : await request('/api/jobs', input);
     if (!key && job.state !== 'ready') setJob(job.key);
-    if (job.seconds) length.value = clock(job.seconds);
+    if (job.title || job.contentSeconds) showInfo({ title: job.title, seconds: job.contentSeconds });
     // A native WebM may finish before the first one-second poll.
     let interval = job.state !== 'queued' ? 250 : 1000;
     while (['queued', 'generating', 'uploading'].includes(job.state)) {
@@ -152,21 +254,33 @@ async function track(input, key) {
         job.state === 'uploading' ? 'アップロード中' : '作成中  ' + job.progress + '%';
       await new Promise(resolve => setTimeout(resolve, interval));
       interval = Math.min(1000, interval * 2);
-      job = await request('/api/jobs/' + job.key);
+      if (signal?.aborted) return;
+      job = await request('/api/jobs/' + job.key, null, signal);
+      if (signal?.aborted) return;
     }
-    setJob(null);
-    if (job.state !== 'ready') throw new Error('作成に失敗しました。時間を置いてもう一度お試しください。');
+    if (job.state !== 'ready') {
+      setJob(null);
+      throw new Error('作成に失敗しました。時間を置いてもう一度お試しください。');
+    }
     ready(job);
   } catch (e) {
-    if (e.cause === 404) setJob(null);
+    if (signal?.aborted) return;
+    if (e.cause?.status === 404) setJob(null);
     status.textContent = '仕上がりイメージ';
+    retry.hidden = !signal;
+    if (e.cause?.status === 409 && e.cause.seconds) {
+      showDuration(e.cause);
+      if (e.cause.seconds <= config.maxSeconds) showError(e.message + ' 長さを修正しました。確認してもう一度作成してください。');
+      return;
+    }
     showError(location.hash.startsWith('#job=') ? '作成状況を取得できません。ページを再読み込みしてください。' :
-      e.constructor === Error ? e.message : '通信できませんでした。同じ内容でもう一度作成してください。',
-      e.message.startsWith('まだ作成') ? length : null);
+      e.constructor === Error ? e.message : '通信できませんでした。もう一度お試しください。');
   } finally {
-    progress.hidden = true;
-    fields.disabled = false;
-    byId('create-label').textContent = 'QR動画を作成';
+    if (!signal?.aborted) {
+      progress.hidden = true;
+      fields.disabled = false;
+      byId('create-label').textContent = 'QR動画を作成';
+    }
   }
 }
 
@@ -183,8 +297,11 @@ try {
   source.placeholder = config.patterns[0].replace('{digits}', '81756595').replace('{slug}', 'abc123');
   byId('time-hint').textContent = '時:分:秒 または秒数（最長 ' + clock(config.maxSeconds) + '）';
   const key = /^#job=([a-f0-9]{64})$/.exec(location.hash)?.[1];
-  if (key) await track(null, key);
-  else fields.disabled = false;
+  if (key) await track({ key });
+  else {
+    fields.disabled = false;
+    if (source.value) sourceChanged();
+  }
 } catch {
   byId('patterns').textContent = '';
   showError('設定を取得できません。サーバーの起動を確認し、ページを再読み込みしてください。');

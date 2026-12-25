@@ -1,6 +1,6 @@
 # QR 動画の作成サーバー
 
-画面は Vite でビルドした静的ファイルを nginx が配信し、作成 API は Node.js 24 上の Hono が提供します。C++ の `anchor-board` が QR を描画し、内蔵の VP8 エンコーダーで WebM を作成します。作品ページへのアクセスや作品のダウンロードは行いません。ブラウザーに S3 の書き込み権限は渡しません。
+画面は Vite でビルドした静的ファイルを nginx が配信し、作成 API は Node.js 24 上の Hono が提供します。C++ の `anchor-board` が QR を描画し、内蔵の VP8 エンコーダーで WebM を作成します。作品の映像や音声はダウンロードしません。ブラウザーに S3 の書き込み権限は渡しません。
 
 ## S3 と起動方法
 
@@ -17,7 +17,7 @@ AWS SDK のリージョンは `auto`、パス形式は `forcePathStyle: true` �
 docker compose up -d --build
 ~~~
 
-[作成画面](http://127.0.0.1:17864/) を開きます。`web`（nginx）が画面を配信し、`/api/` を `generator` に中継します。Compose はこの PC のループバックだけで待ち受けます。作品 URL を入力し、初回のみ長さを指定します。作成済みの場合は保存されている長さと URL を返します。サーバーを止めても S3 の動画は削除されません。
+[作成画面](http://127.0.0.1:17864/) を開きます。`web`（nginx）が画面を配信し、`/api/` を `generator` に中継します。Compose はこの PC のループバックだけで待ち受けます。作品 URL を入力すると作成済みの動画を自動で探します。初回は本編の長さを確認して作成します。サーバーを止めても S3 の動画は削除されません。
 
 ## 画面の開発
 
@@ -31,9 +31,18 @@ npm run dev
 
 画面のソースは `web/`、ブラウザーと API で共有する URL の処理は `shared/`、本番の nginx 設定は `nginx.conf.template` です。`npm run build` の出力は `dist/` です。
 
+## URL の確認と作品情報
+
+作成画面と API は Netflix・ニコニコ動画・ABEMA の対応する視聴 URL からクエリをすべて取り除き、ほかのサービスでは `utm_source`・`gclid`・`fbclid` など既知の計測用パラメーターだけを除去します。フラグメントは受け付けません。許可リストに合わない URL は配信元や S3 に問い合わせません。
+
+- URL 入力時は `POST /api/lookup` に JSON で `{"url":"https://www.nicovideo.jp/watch/sm9"}` を送ります。照会だけで生成は始まりません。作成済みなら `state: "ready"` と `movieUrl`、作成中なら現在の進捗と `key` を返します。未作成なら `state: "missing"` と `title`、`seconds` を返します。取得できない項目は `null` です。
+- 作成済みの場合は QR 動画の URL を先に表示します。`seconds` は保存済み WebM の長さです。配信元の情報がキャッシュにあれば `title` と `contentSeconds` を返します。`fetchMetadata: true` の場合は同じ JSON を `POST /api/metadata` に送り、タイトルと本編の秒数を追加で表示できます。この照会が失敗しても動画 URL は使えます。
+- ニコニコ動画（`sm`・`so`）は `ext.nicovideo.jp` の `getthumbinfo`、ABEMA は `abema.tv` の対象エピソードにある公開 JSON-LD の `VideoObject` を使います。サーバーから HTTPS で取得し、Cookie・元のクエリは送りません。リダイレクトには追従せず、取得は最長 3 秒です。Netflix・Prime Video や長さを取得できない場合は手入力します。
+- 作品情報のキャッシュは API プロセスのメモリ内で最大 1,024 件です。同じ URL の同時照会はまとめ、長さを取得できた場合は 24 時間、取得できなかった場合は 1 分間保持します。照会で長さを取得できなかったときは作成時に一度再確認します。保存済み WebM の確認結果は URL 照会に限り 1 分間再利用します。キャッシュは再起動で消えます。タイトルは S3 に書き込みません。
+
 ## 生成と再利用
 
-1. `POST /api/jobs` に JSON で `{"url":"https://www.netflix.com/watch/81756595","seconds":8679}` を送ります。作成画面と API は Netflix・ニコニコ動画・ABEMA の対応する視聴 URL からクエリをすべて取り除き、その後で URL を許可リストと照合します。ほかのサービスでは `utm_source`・`gclid`・`fbclid` など既知の計測用パラメーターだけを除去します。フラグメントは受け付けません。許可リストに合わない URL は生成や S3 の照会を行いません。視聴者のアプリも QR の URL を従来どおり照合します。
+1. `POST /api/jobs` に JSON で `{"url":"https://www.netflix.com/watch/81756595","seconds":8679}` を送ります。秒数は 1 から `MAX_SECONDS` までの整数です。サーバーが配信元から取得した秒数と 1 秒でも違う場合は `409 Conflict` と `error`、正しい `seconds`、`title` を返し、生成しません。画面には正しい長さが反映されます。内容を確認してからもう一度作成を押してください。
 2. キーは接頭辞 `v8/` と、上記の処理後の URL の SHA-256（小文字の 64 桁）と拡張子 `.webm` の連結です。長さを変えてもキーは変わりません。既存なら 200 で `movieUrl`、`seconds`、`reused: true` を返します。`seconds` を省略した場合は既存動画の取得のみ可能です。
 3. 新規の場合は 202 と `key` を返します。`GET /api/jobs/<key>` で `queued`、`generating`、`uploading`、`ready` または `failed` を確認できます。Web 画面では作成中の URL に `#job=<key>` が付きます。再読み込みすると、そのキーで進捗の取得を再開します。完了・失敗・期限切れでキーは消えます。同時に同じ URL を送った場合も 1 回だけ生成します。同時に処理するジョブは 1 件、待ち行列は最大 8 件です。1 件の処理は最大 30 分、一時ファイルは 128 MiB 以内です。
 4. 生成が正常終了したファイルを S3 へ送信します。16 MiB を超えるデータは分割して送ります。[条件付き書き込み](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) を使い、保存後は HEAD で容量と `seconds` メタデータを照合します。作成用の一時ファイルは削除します。

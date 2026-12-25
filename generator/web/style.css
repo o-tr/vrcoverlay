@@ -35,8 +35,7 @@ h1 { font-size: clamp(30px, 4vw, 40px); line-height: 1.25; letter-spacing: -0.03
   gap: clamp(28px, 4vw, 56px); padding: clamp(26px, 3.75vw, 48px); align-items: center }
 fieldset { min-width: 0; border: none; padding: 0 }
 label { display: block; font-weight: 700; font-size: 15px; margin-bottom: 8px }
-label span { font-size: 12px; color: var(--note); margin-left: 10px; font-weight: 400 }
-label:not(:first-child) { margin-top: 25px }
+#manual { margin-top: 25px }
 .input { position: relative }
 .input svg { color: #62757b; position: absolute; left: 15px; top: 50%; transform: translateY(-50%) }
 input, button { font: inherit; border-radius: 10px; min-height: 50px; padding: 11px 15px; color: var(--ink) }
@@ -47,7 +46,18 @@ input:focus { outline: 2px solid #39ba9548; border-color: #008f73 }
 input[aria-invalid="true"] { border-color: #b92b30 }
 #length { font: 17px var(--mono); letter-spacing: .045em }
 small { font-size: 13px; line-height: 1.6; color: var(--note); display: block; margin-top: 7px; overflow-wrap: anywhere }
+details { margin-top: 10px }
+summary { color: var(--teal); font-size: 13px; font-weight: 600; cursor: pointer }
 #patterns { white-space: pre-line }
+#lookup-note:not(:empty) { color: var(--teal); margin-top: 18px; font-weight: 600 }
+#retry { margin-top: 16px }
+#info { margin-top: 22px; padding: 14px 16px; border-radius: 10px; background: #eff8f5;
+  overflow-wrap: anywhere; font-size: 15px }
+#title:not(:empty) { display: block; line-height: 1.55 }
+#title:not(:empty) + #runtime { margin-top: 6px }
+#runtime { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--teal); font-size: 13px }
+#runtime svg { width: 16px; height: 16px }
+#duration { font: 600 16px var(--mono); letter-spacing: .03em; margin-left: 4px }
 button { display: inline-flex; justify-content: center; align-items: center; gap: 10px;
   background: var(--teal); color: #fff; border: 0; padding-inline: 22px;
   font-weight: 700; cursor: pointer; white-space: nowrap }

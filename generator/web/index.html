@@ -22,7 +22,7 @@
   </header>
   <main class="wrap">
     <h1>QR動画を作成</h1>
-    <p class="intro">VRChatの動画プレイヤーで使える動画を作ります。同じ作品URLなら作成済みの動画を使えます。</p>
+    <p class="intro">作品のURLを入力してください。作成済みのQR動画があれば、すぐにVRChat用のURLを表示します。</p>
     <div class="workspace">
       <form id="form" novalidate autocomplete="off">
         <fieldset id="fields" disabled>
@@ -30,20 +30,37 @@
           <div class="input">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14l4-4m-5 1L6.5 13.5a3.54 3.54 0 0 0 5 5L14 16m-4-8 2.5-2.5a3.54 3.54 0 0 1 5 5L15 13" transform="translate(-3 -3) scale(1.25)"/></svg>
             <input type="url" id="source" placeholder="https://www.netflix.com/watch/81756595" required
-               inputmode="url" autocapitalize="off" spellcheck="false" aria-describedby="patterns tracker-hint">
+               inputmode="url" autocapitalize="off" spellcheck="false" aria-describedby="source-hint">
           </div>
-          <small id="patterns">許可するURLを確認中…</small>
-          <small id="tracker-hint">Netflix・ニコニコ動画・ABEMA はクエリをすべて、ほかのサイトは既知のトラッカーだけを取り除きます。</small>
-          <label for="length">本編の長さ<span>作成済みなら省略可</span></label>
-          <div class="input">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
-            <input id="length" type="text" placeholder="02:24:39" maxlength="8" spellcheck="false" aria-describedby="time-hint">
+          <small id="source-hint">ニコニコ動画とABEMAは公開情報からタイトルと本編の長さを自動取得します。</small>
+          <details>
+            <summary>対応するURLの形式</summary>
+            <small id="patterns">許可するURLを確認中…</small>
+            <small>Netflix・ニコニコ動画・ABEMAはクエリをすべて、ほかのサイトは既知のトラッカーだけを取り除きます。</small>
+          </details>
+          <small id="lookup-note" role="status"></small>
+          <button id="retry" type="button" hidden>もう一度確認</button>
+          <div id="info" role="status" hidden>
+            <strong id="title"></strong>
+            <div id="runtime">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+              本編の長さ <span id="duration"></span>
+            </div>
           </div>
-          <small id="time-hint">時:分:秒 または秒数</small>
-          <button id="create" type="submit">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h2v2h-2zM21 14v3m-6 4h3m3 0h.01"/></svg>
-            <span id="create-label">QR動画を作成</span>
-          </button>
+          <div id="timing" hidden>
+            <div id="manual" hidden>
+              <label for="length">本編の長さ</label>
+              <div class="input">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+                <input id="length" type="text" placeholder="02:24:39" maxlength="8" required spellcheck="false" aria-describedby="time-hint">
+              </div>
+              <small id="time-hint">時:分:秒 または秒数</small>
+            </div>
+            <button id="create" type="submit">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h2v2h-2zM21 14v3m-6 4h3m3 0h.01"/></svg>
+              <span id="create-label">QR動画を作成</span>
+            </button>
+          </div>
         </fieldset>
         <noscript>この画面ではJavaScriptを有効にしてください。</noscript>
         <p id="error" role="alert" hidden></p>

@@ -45,17 +45,18 @@ test('v8 keeps the corners fixed, updates the center and leaves the bottom margi
   }
 });
 
-async function listen(t, cfg, store, renderer) {
-  const {server, stop} = app(cfg, store, renderer);
+async function listen(t, cfg, store, renderer, fetchMetadata) {
+  const {server, stop} = app(cfg, store, renderer, fetchMetadata);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(stop);
   const base = 'http://127.0.0.1:' + server.address().port;
-  function post(value, headers = {}) {
-    return fetch(base + '/api/jobs', { method:'POST', body: JSON.stringify(value),
+  function post(value, headers = {}, path = '/api/jobs') {
+    return fetch(base + path, { method:'POST', body: JSON.stringify(value),
       headers: { 'Content-Type':'application/json', Origin:cfg.origin || base, ...headers } });
   }
-  return { base, post, get: (path, options) => fetch(base + path, options) };
+  const lookup = (value, headers) => post(value, headers, '/api/lookup');
+  return { base, post, lookup, get: (path, options) => fetch(base + path, options) };
 }
 
 async function waitForJob(get, key) {
@@ -264,6 +265,81 @@ test('only permitted patterns and valid integer lengths start a job', async t =>
   assert.equal(requests, 0);
 });
 
+test('URL lookup validates the request and never starts a job or looks up arbitrary sites', async t => {
+  const cfg = config(t, 'https://qr.example.org');
+  const find = t.mock.fn(() => null);
+  const render = t.mock.fn();
+  const metadata = t.mock.fn();
+  const { get, post, lookup } = await listen(t, cfg, { find, close() {} }, render, metadata);
+  assert.equal((await get('/api/lookup')).status, 405);
+  assert.equal((await get('/api/metadata')).status, 405);
+  for (const body of [input, null, { url: 'https://other.example.org/123' }, { url, extra: 1 }]) {
+    assert.equal((await lookup(body)).status, 400);
+    assert.equal((await post(body, {}, '/api/metadata')).status, 400);
+  }
+  assert.equal((await lookup({ url }, { 'Content-Type': 'text/plain' })).status, 415);
+  assert.equal((await lookup({ url }, { Origin: 'https://other.example.org' })).status, 403);
+  assert.equal((await lookup({ url }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await lookup({ url: url.padEnd(4096, '1') })).status, 413);
+  assert.equal(find.mock.callCount(), 0);
+  const result = await lookup({ url: tracked });
+  assert.equal(result.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await result.json(), { state: 'missing', seconds: null, title: null });
+  assert.equal(find.mock.callCount(), 1);
+  const key = createHash('sha256').update(url).digest('hex');
+  assert.equal(find.mock.calls[0].arguments[0], key);
+  assert.equal((await get('/api/jobs/' + key)).status, 404);
+  assert.equal(metadata.mock.callCount(), 0);
+  assert.equal(render.mock.callCount(), 0);
+});
+
+test('lookup prefers existing movies, suggests a duration on a miss and never masks a storage failure', async t => {
+  const { board, dataDir } = config(t);
+  const cfg = settings({ ANCHOR_BOARD: board, DATA_DIR: dataDir });
+  const url = 'https://www.nicovideo.jp/watch/so23335421';
+  const input = { url: url + '?start=94&ref=share' };
+  const key = createHash('sha256').update(url).digest('hex');
+  const saved = { seconds: 61, bytes: 123, movieUrl: 'https://media.example.org/v8/' + key + '.webm' };
+  const store = { find: t.mock.fn(() => saved), close() {} };
+  const render = t.mock.fn();
+  const metadata = t.mock.fn(async () => new Response(
+    '<nicovideo_thumb_response status="ok"><thumb><video_id>so23335421</video_id>' +
+    '<title>本編</title><length>24:16</length></thumb></nicovideo_thumb_response>'));
+  const { lookup, get, post } = await listen(t, cfg, store, render, metadata);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const ready = { key, ...saved, state: 'ready', progress: 100, reused: true };
+  assert.deepEqual(await (await lookup(input)).json(), { ...ready, fetchMetadata: true });
+  assert.deepEqual(await (await get('/api/jobs/' + key)).json(), ready);
+  assert.equal(metadata.mock.callCount(), 0);
+  const details = { title: '本編', seconds: 1456 };
+  assert.deepEqual(await (await post(input, {}, '/api/metadata')).json(), details);
+  assert.deepEqual(await (await lookup({ url })).json(), { ...ready, title: '本編', contentSeconds: 1456 });
+  assert.equal(store.find.mock.callCount(), 1);
+  now += 61_000;
+  const report = t.mock.method(console, 'error', () => {});
+  store.find = () => { throw new Error('unavailable'); };
+  assert.equal((await lookup(input)).status, 502);
+  assert.equal(report.mock.callCount(), 1);
+  assert.equal(metadata.mock.callCount(), 1);
+  store.find = () => null;
+  assert.deepEqual(await (await lookup(input)).json(), { state: 'missing', ...details });
+  assert.equal(metadata.mock.calls[0].arguments[0], 'https://ext.nicovideo.jp/api/getthumbinfo/so23335421');
+  assert.equal((await post(input)).status, 400);
+  // The generator checks the server's own duration even for direct submissions.
+  const conflict = await post({ ...input, seconds: 1455 });
+  assert.equal(conflict.status, 409);
+  const problem = await conflict.json();
+  assert.equal(problem.seconds, 1456);
+  assert.equal(problem.title, '本編');
+  assert.match(problem.error, /00:24:16/);
+  // A movie created between lookup and a valid submit wins.
+  store.find = () => saved;
+  assert.deepEqual(await (await post({ ...input, seconds: 1456 })).json(), { ...ready, title: '本編', contentSeconds: 1456 });
+  assert.equal(metadata.mock.callCount(), 1);
+  assert.equal(render.mock.callCount(), 0);
+});
+
 test('a proxy origin controls submissions but cannot change the S3 playback URL', async t => {
   const cfg = config(t, 'https://qr.example.org');
   const s3 = storage({
@@ -350,7 +426,7 @@ test('real encoder and AWS SDK store only v8 WebM and leave legacy movies untouc
     S3_NORMAL_ENDPOINT: host, S3_NORMAL_BUCKET: 'example-movies', S3_NORMAL_PUBLIC_BASE_URL: host + '/example-movies',
     S3_NORMAL_ACCESS_KEY:'test', S3_NORMAL_SECRET_KEY:'test',
   });
-  const { get, post } = await listen(t, cfg, store);
+  const { get, post } = await listen(t, cfg, store, undefined, async () => new Response('', { status: 503 }));
   assert.equal((await post({url})).status, 400);
   const first = await post({ url: sharedUrl, seconds });
   assert.equal(first.status, 202);

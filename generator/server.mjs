@@ -45,8 +45,8 @@ function publicOrigin(c, config) {
 }
 
 // Static files are built by Vite and served by nginx. This app is only the API.
-export function app(config, store, render) {
-  const jobs = createJobs(config, store, render);
+export function app(config, store, render, fetchMetadata) {
+  const jobs = createJobs(config, store, render, fetchMetadata);
   const api = new Hono();
 
   api.use(async (c, next) => {
@@ -62,7 +62,7 @@ export function app(config, store, render) {
     width: movieFormat.width, height: movieFormat.height,
   }));
 
-  api.post('/api/jobs', async (c, next) => {
+  async function requireJson(c, next) {
     const origin = publicOrigin(c, config);
     if (c.req.header('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
       throw new RequestError(415, 'JSONが必要です。');
@@ -70,29 +70,37 @@ export function app(config, store, render) {
     const from = c.req.header('origin');
     const site = c.req.header('sec-fetch-site');
     if ((from && from !== origin) || (site && site !== 'same-origin')) {
-      throw new RequestError(403, 'このページからは作成できません。');
+      throw new RequestError(403, 'このページからは利用できません。');
     }
     await next();
-  }, bodyLimit({
+  }
+  const limit = bodyLimit({
     maxSize: 2048,
     onError() { throw new RequestError(413, '入力が長すぎます。'); },
-  }), async c => {
+  });
+  api.post('/api/lookup', requireJson, limit, async c => {
+    return c.json(await jobs.lookup(await readInput(c)));
+  });
+  api.post('/api/metadata', requireJson, limit, async c => {
+    return c.json(await jobs.metadata(await readInput(c)));
+  });
+  api.post('/api/jobs', requireJson, limit, async c => {
     const job = await jobs.submit(await readInput(c));
     return c.json(job, job.state === 'ready' ? 200 : 202);
   });
 
-  const lookup = '/api/jobs/:key{[a-f0-9]{64}}';
-  api.get(lookup, c => {
+  const statusPath = '/api/jobs/:key{[a-f0-9]{64}}';
+  api.get(statusPath, c => {
     publicOrigin(c, config);
     return c.json(jobs.status(c.req.param('key')));
   });
-  for (const path of ['/api/jobs', lookup]) {
+  for (const path of ['/api/lookup', '/api/metadata', '/api/jobs', statusPath]) {
     api.all(path, () => { throw new RequestError(405, 'この操作は利用できません。'); });
   }
 
   api.notFound(c => c.json({ error: '見つかりません。' }, 404));
   api.onError((error, c) => {
-    if (error instanceof RequestError) return c.json({ error: error.message }, error.status);
+    if (error instanceof RequestError) return c.json({ error: error.message, ...error.details }, error.status);
     console.error('Request failed:', error.code || error.name);
     return c.json({ error: 'サーバーで処理に失敗しました。' }, 500);
   });

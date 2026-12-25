@@ -4,9 +4,9 @@ resources:
   - deployment.yaml
 images:
   - name: ghcr.io/o-tr/vrcoverlay-generator
-    newTag: v0.5.0
+    newTag: v0.6.0
   - name: ghcr.io/o-tr/vrcoverlay-generator-web
-    newTag: v0.5.0
+    newTag: v0.6.0
 configMapGenerator:
   - name: vrcoverlay-config
     literals:

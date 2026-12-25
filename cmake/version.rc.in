@@ -6,7 +6,7 @@ PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
-FILETYPE VFT_APP
+FILETYPE @filetype@
 FILESUBTYPE VFT2_UNKNOWN
 BEGIN
     BLOCK "StringFileInfo"
@@ -16,7 +16,7 @@ BEGIN
             VALUE "FileDescription", "@description@"
             VALUE "FileVersion", "@PROJECT_VERSION@"
             VALUE "InternalName", "@filename@"
-            VALUE "OriginalFilename", "@filename@.exe"
+            VALUE "OriginalFilename", "@original@"
             VALUE "ProductName", "VRCOverlay"
             VALUE "ProductVersion", "@PROJECT_VERSION@"
         END

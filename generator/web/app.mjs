@@ -10,7 +10,7 @@ const preview = byId('preview');
 const status = byId('status');
 const spec = byId('spec');
 function showFormat() {
-  spec.textContent = (config.webm ? 'WebM' : 'MP4') + '  ' + diagram.width + ' × ' + diagram.height;
+  spec.textContent = 'WebM  ' + diagram.width + ' × ' + diagram.height;
 }
 const progress = byId('progress');
 const result = byId('result');
@@ -20,17 +20,16 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 byId('local').hidden = !local;
 
 // Static layout illustration. These are not decodable QR symbols.
-function illustrate(centerClock = false) {
+function illustrate() {
   const ctx = diagram.getContext('2d');
   ctx.fillStyle = 'white';
   ctx.fillRect(0, 0, diagram.width, diagram.height);
-  ctx.setTransform(diagram.width / 1024, 0, 0, diagram.height / 576, 0, 0);
   ctx.fillStyle = 'black';
   let seed = 149;
   function symbol(x, y, modules) {
     ctx.save();
     ctx.translate(x, y);
-    ctx.scale(8, 8);
+    ctx.scale(2, 2);
     const end = modules - 7;
     for (let i = 0; i < modules; i++) for (let j = 0; j < modules; j++) {
       if ((i < 8 && j < 8) || (i >= end - 1 && j < 8) || (i < 8 && j >= end - 1)) continue;
@@ -46,24 +45,9 @@ function illustrate(centerClock = false) {
     }
     ctx.restore();
   }
-  // Match DirectMovie's corner markers and clock. The center size varies by URL.
-  for (const x of [32, 792]) for (const y of [56, 288]) symbol(x, y, 25);
-  if (centerClock) symbol(344, 104, 41);
-  else symbol(364, 124, 37);
-  let x = 444;
-  for (const digit of '00:00:00') {
-    if (digit === ':') {
-      ctx.fillRect(x, 544, 4, 4);
-      ctx.fillRect(x, 552, 4, 4);
-      x += 8;
-    } else {
-      ctx.fillRect(x, 536, 16, 28);
-      ctx.fillStyle = 'white';
-      ctx.fillRect(x + 4, 540, 8, 20);
-      ctx.fillStyle = 'black';
-      x += 20;
-    }
-  }
+  // Match DirectMovie's corner markers. The center size varies by URL.
+  for (const x of [8, 198]) for (const y of [14, 72]) symbol(x, y, 25);
+  symbol(86, 26, 41);
 }
 
 async function request(path, data) {
@@ -161,7 +145,7 @@ async function track(input, key) {
     if (!key && job.state !== 'ready') setJob(job.key);
     if (job.seconds) length.value = clock(job.seconds);
     // A native WebM may finish before the first one-second poll.
-    let interval = config.webm && job.state !== 'queued' ? 250 : 1000;
+    let interval = job.state !== 'queued' ? 250 : 1000;
     while (['queued', 'generating', 'uploading'].includes(job.state)) {
       progress.value = job.progress;
       status.textContent = job.state === 'queued' ? '順番待ち（' + job.position + '番目）' :
@@ -187,18 +171,13 @@ async function track(input, key) {
 }
 
 form.addEventListener('submit', submit);
-illustrate();
 let config;
 try {
   config = await request('/api/config');
-  diagram.width = config.width ?? diagram.width;
-  diagram.height = config.height ?? diagram.height;
-  illustrate(config.centerClock);
+  diagram.width = config.width;
+  diagram.height = config.height;
+  illustrate();
   showFormat();
-  if (config.centerClock) {
-    diagram.setAttribute('aria-label', '中央に作品URLと再生時刻、四隅に固定マーカーを表示するQR動画のイメージ');
-    byId('clock-note').hidden = false;
-  }
   const examples = config.patterns.map(s => s.replace('{digits}', '数字').replace('{slug}', '英数字・ハイフン・アンダースコア'));
   byId('patterns').textContent = '対象　' + examples.join('\n');
   source.placeholder = config.patterns[0].replace('{digits}', '81756595').replace('{slug}', 'abc123');

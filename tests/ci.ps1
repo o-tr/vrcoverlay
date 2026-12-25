@@ -2,7 +2,8 @@
 # Build the same distributable locally and on a Windows GitHub runner.
 param(
     [string]$Build=(Join-Path $PSScriptRoot '../build/ci'),
-    [string]$Tag=''
+    [string]$Tag='',
+    [string]$ReShadeSDK=''
 )
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -10,7 +11,7 @@ $project=(Resolve-Path -LiteralPath "$PSScriptRoot/..").Path
 $root=[IO.Path]::GetFullPath($Build,$PWD.Path)
 $node=(Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 # CMake selects the installed Visual Studio version on each Windows image.
-cmake -S $project -B $root -A x64 "-DNODE_EXECUTABLE:FILEPATH=$node"
+cmake -S $project -B $root -A x64 "-DNODE_EXECUTABLE:FILEPATH=$node" "-DVRCOVERLAY_RESHADE_SDK:PATH=$ReShadeSDK"
 $version=(Get-Content -LiteralPath "$root/version.txt" -Raw).Trim()
 if($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$'){throw 'Invalid CMake version'}
 if($Tag -and $Tag -cne "v$version"){throw "Tag $Tag does not match project version v$version"}
@@ -35,7 +36,7 @@ try {
     # A package must have no non-QR playback entry points.
     & {
         $PSNativeCommandUseErrorActionPreference=$false
-        foreach($flag in '--url','--catalog','--anchor-id','--qr-origin','--firefox','--pick','--hwnd') {
+        foreach($flag in '--url','--catalog','--anchor-id','--qr-origin','--firefox','--pick','--hwnd','--scene-view','--scene-columns') {
             & "$app/vrcoverlay.exe" $flag 'unsupported'
             if($LASTEXITCODE -ne 2){throw "Unexpected support for $flag"}
         }

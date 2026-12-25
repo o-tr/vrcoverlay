@@ -7,7 +7,7 @@
 #include <stdexcept>
 
 namespace anchor {
-// Test scenes use the same sample grid as encoded MP4s.
+// Test scenes use the same sample grid as the WebM output.
 std::vector<uint32_t> board(int second,const std::string& url) {
     std::vector<uint8_t> gray;
     directFrame(gray,url,second);

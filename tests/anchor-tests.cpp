@@ -1,4 +1,5 @@
 #include "anchor.h"
+#include "scene-bounds.h"
 #include "playback-clock.h"
 #include <ReadBarcode.h>
 #include <BitMatrix.h>
@@ -18,7 +19,10 @@ void require(bool condition,const char* message) {
     if(!condition) throw std::runtime_error(message);
 }
 
-// Independent, measured QR corners from the two 1600x1600 SteamVR mirrors.
+// Projected V8 corners from two independent 1600x1600 SteamVR measurements.
+// Per-eye homographies fit 16 measured points (396 px markers inset by 72
+// on the 1920x1080 board, under 1 px residual). Evaluate them at 375 px
+// markers inset by 60 horizontally, 105 at the top and 165 at the bottom.
 // A synthetic renderer sharing Camera::slope would hide a swapped vertical FOV.
 void asymmetricProjection() {
     const Stereo cameras{
@@ -26,44 +30,31 @@ void asymmetricProjection() {
         Camera::fromOpenVR({{ .035,0,0}},-.918893,1.40317,-1.35472,.950045,1600,1600)
     };
     const V2 points[2][4][4]={
-        {{{708,298},{804,283},{806,410},{711,418}},
-         {{1104,236},{1256,212},{1246,373},{1098,386}},
-         {{1096,438},{1243,430},{1233,580},{1091,578}},
-         {{712,459},{807,454},{808,574},{716,573}}},
-        {{{357,285},{454,270},{455,397},{361,405}},
-         {{754,223},{907,199},{897,361},{748,373}},
-         {{746,425},{893,417},{883,567},{741,565}},
-         {{362,447},{457,441},{458,561},{365,559}}}
+        {{{705.2,308.7},{796,295},{797.7,414.1},{708.6,421.2}},
+         {{1115.1,246.9},{1260.3,225},{1250.6,377.7},{1109.5,389.1}},
+         {{1108.6,411.2},{1249.1,401.5},{1240,545.4},{1103.4,545.7}},
+         {{709.1,438.9},{798,432.7},{799.6,546.4},{712.3,546.6}}},
+        {{{354.6,295.8},{445.5,282.1},{447.3,401.2},{358.1,408.3}},
+         {{765.5,234},{911.2,212.1},{901.1,365},{759.7,376.3}},
+         {{758.7,398.4},{899.6,388.7},{890.1,532.5},{753.3,532.7}},
+         {{358.7,425.9},{447.6,419.8},{449.3,533.2},{362,533.4}}}
     };
     Observations observations;
     for(int eye=0;eye<2;++eye) for(int corner=0;corner<4;++corner) {
         const std::string url="https://example.org/watch/1";
         Tag tag{corner,438,{},url,boardChecksum(url)};
-        // The measured markers spanned 396 px at 1920x1080. The outer
-        // edges are unchanged. Extrapolate only the two inward edges
-        // using each measured image's own horizontal and vertical scale.
-        const auto& q=points[eye][corner];
-        for(int k=0;k<4;++k) {
-            auto p=q[k];
-            auto extend=[&](V2 other) {
-                p.x+=(q[k].x-other.x)*36/396;
-                p.y+=(q[k].y-other.y)*36/396;
-            };
-            if((corner==0 || corner==3)==(k==1 || k==2)) extend(q[k^1]);
-            if((corner<2)==(k>=2)) extend(q[k^3]);
-            tag.pixels[k]=p;
-        }
+        for(int k=0;k<4;++k) tag.pixels[k]=points[eye][corner][k];
         observations[eye].push_back(tag);
     }
     auto fit=solve(cameras,observations);
-    require(fit && fit->stereo && fit->markers==4 && fit->second==438,"real HMD lock");
+    require(fit && fit->stereo && fit->markers==4 && fit->second==438,"asymmetric projection lock");
     std::cout<<"Asymmetric HMD reprojection RMS="<<fit->rms<<"px width="<<fit->pose.width<<"m\n";
     require(fit->rms<1 && fit->pose.width>7.5 && fit->pose.width<9.5,"wrong asymmetric projection");
     for(auto& tag:observations[1]) for(auto& p:tag.pixels) p.y+=27;
     require(!solve(cameras,observations),"inconsistent direct URL stereo pair accepted");
 }
 
-void centerAndClocks() {
+void markerPayloads() {
     const std::string page="https://www.netflix.com/watch/81756595";
     std::vector<uint8_t> frame,other;
     directFrame(frame,page,94);
@@ -75,74 +66,47 @@ void centerAndClocks() {
     for(const auto& code:raw) {
         if(!code.isValid()) continue;
         auto text=code.text();
-        if(text==page) {
+        if(text=="V8:00094:"+page) {
             const auto& pos=code.position();
             require(std::abs(pos[0].x+pos[2].x-w)<4 && std::abs(pos[0].y+pos[2].y-(h-markerBottom+markerTop))<4,
                     "URL must be centered");
             ++centers;
         } else {
-            for(int i=0;i<4;++i) if(text==markerText(i,94,page))
+            for(int i=0;i<4;++i) if(text=="V8:"+std::string(1,char('A'+i))+":"+boardChecksum(page))
                 mask|=1<<i;
         }
     }
-    require(centers==1 && mask==15 && raw.size()==5,"Expected one URL and four clocks");
+    require(centers==1 && mask==15 && raw.size()==5,"Expected a center clock and four static markers");
     auto hidden=frame;
     for(int row=0;row<h;++row) {
-        std::fill_n(hidden.data()+row*w+240,544,255);
-        std::copy_n(other.data()+row*w+240,544,frame.data()+row*w+240);
+        std::fill_n(hidden.data()+row*w+60,w-120,255);
+        std::copy_n(other.data()+row*w+60,w-120,frame.data()+row*w+60);
     }
     auto blank=decode(hidden.data(),w,h,w);
     require(blank.size()==4 && blank.front().url.empty(),"Corners alone opened a page");
     auto locked=decode(hidden.data(),w,h,w,page);
-    require(locked.size()==4 && locked.front().url==page && locked.front().second==94,
-            "Corner clocks lost the active page");
+    require(locked.size()==4 && locked.front().url==page && locked.front().second==-1,
+            "Static markers must keep the lock without reporting time");
     auto changed=decode(hidden.data(),w,h,w,"https://www.netflix.com/watch/123");
     require(changed.size()==4 && changed.front().url.empty(),"Old lock used for another movie");
-    require(decode(frame.data(),w,h,w,page).empty(),"Different center and corner clocks accepted");
-    auto single=decode(hidden.data(),264,288,w,page);
-    require(single.size()==1 && single.front().corner==0 && single.front().second==94,
-            "Single visible clock cannot report time");
-}
-
-// Movies made before v6 stay on S3 and must keep working.
-constexpr int legacyW=888,legacyH=496;
-std::vector<uint8_t> legacyFrame(const std::string& url,int second) {
-    using namespace ZXing;
-    constexpr int w=legacyW,h=legacyH;
-    std::vector<uint8_t> pixels(w*h,255);
-    auto draw=[&](const std::string& text,QRCode::ErrorCorrectionLevel level,int x,int y,bool center) {
-        const auto qr=QRCode::Writer().setErrorCorrectionLevel(level).setMargin(0).encode(text,0,0);
-        if(center) {x-=qr.width()*4;y-=qr.height()*4;}
-        for(int row=0;row<qr.height()*8;++row) for(int col=0;col<qr.width()*8;++col)
-            if(qr.get(col/8,row/8)) pixels[(y+row)*w+x+col]=0;
-    };
-    for(int i=0;i<4;++i) {
-        char text[32];
-        std::snprintf(text,sizeof text,"VRC3:%c:%06d:%s",'A'+i,second,boardChecksum(url).c_str());
-        draw(text,QRCode::ErrorCorrectionLevel::Quality,i==1||i==2?w-232:32,i>=2?h-232:32,false);
-    }
-    draw(url,QRCode::ErrorCorrectionLevel::Medium,w/2,h/2,true);
-    return pixels;
+    require(decode(frame.data(),w,h,w,page).empty(),"Different center and corner checksums accepted");
+    auto single=decode(hidden.data(),66,72,w,page);
+    require(single.size()==1 && single.front().corner==0 && single.front().second==-1,
+            "Single corner incorrectly reported a time");
 }
 
 void layoutPositions() {
     const std::string page="https://www.netflix.com/watch/81756595";
-    std::vector<uint8_t> frames[3]={legacyFrame(page,94),{},{}};
-    directFrame(frames[1],page,94);
-    DirectMovie(page,true,MovieLayout::centerClock).render(frames[2],94);
-    for(int layout=0;layout<3;++layout) {
-        const int w=layout==2?frameW/4:layout?frameW:legacyW;
-        const int h=layout==2?frameH/4:layout?frameH:legacyH;
-        const double scale=double(W)/w,top=(H-h*scale)/2;
-        auto tags=decode(frames[layout].data(),w,h,w);
-        require(tags.size()==4,"layout not decoded");
-        for(const auto& tag:tags) {
-            require(tag.layout==layout && tag.second==94 && tag.url==page,"wrong layout or payload");
-            for(int k=0;k<4;++k) {
-                const auto expected=feature(tag.corner,k,layout);
-                const auto actual=local(tag.pixels[k].x*scale,top+tag.pixels[k].y*scale);
-                require(std::hypot(expected.x-actual.x,expected.y-actual.y)*W<6,"marker geometry differs from the movie");
-            }
+    std::vector<uint8_t> frame;
+    directFrame(frame,page,94);
+    auto tags=decode(frame.data(),frameW,frameH,frameW);
+    require(tags.size()==4,"layout not decoded");
+    for(const auto& tag:tags) {
+        require(tag.second==94 && tag.url==page,"wrong payload");
+        for(int k=0;k<4;++k) {
+            const auto expected=feature(tag.corner,k);
+            const auto actual=local(tag.pixels[k].x*boardScale,tag.pixels[k].y*boardScale);
+            require(std::hypot(expected.x-actual.x,expected.y-actual.y)*W<6,"marker geometry differs from the movie");
         }
     }
 }
@@ -153,8 +117,8 @@ std::vector<uint8_t> cover(std::vector<uint8_t> frame,const PlayerUi& ui) {
     constexpr int w=frameW,h=frameH;
     for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
         double v=std::lerp(double(frame[y*w+x]),double(ui.level),ui.dim);
-        if((y+.5)/h>1-ui.bar) v=x/12%5==0?220:30;
-        if((y+.5)/h<ui.title) v=x<500 && x/7%2?230:30;
+        if((y+.5)/h>1-ui.bar) v=x/3%5==0?220:30;
+        if((y+.5)/h<ui.title) v=x<125 && x/2%2?230:30;
         const double dx=x-w/2.,dy=y-h/2.;
         if(std::hypot(dx,dy)<ui.icon*h/2) v=235;
         frame[y*w+x]=uint8_t(v+.5);
@@ -176,19 +140,19 @@ void movieFrames() {
     }
 }
 
-// Covered v7 centers must not turn a moving clock into a pause.
+// Covered centers must not turn a moving clock into a pause.
 void centerClock() {
     const std::string page="https://www.netflix.com/watch/81756595";
-    DirectMovie movie(page,false,MovieLayout::centerClock);
+    DirectMovie movie(page);
     std::vector<uint8_t> first,next;
     movie.render(first,94);
     movie.render(next,95);
     constexpr int w=frameW,h=frameH;
     for(int row=0;row<h;++row) {
-        for(int x:{0,w-240})
-            require(std::equal(first.data()+row*w+x,first.data()+row*w+x+240,next.data()+row*w+x),
+        for(int x:{0,w-60})
+            require(std::equal(first.data()+row*w+x,first.data()+row*w+x+60,next.data()+row*w+x),
                     "Static marker changed");
-        std::fill_n(next.data()+row*w+240,w-480,255);
+        std::fill_n(next.data()+row*w+60,w-120,255);
     }
     auto locked=decodeDimmed(next.data(),w,h,w,page);
     require(locked.size()==4 && locked.front().url==page && locked.front().second==-1,
@@ -204,6 +168,13 @@ void centerClock() {
     movie.render(next,110);
     auto recovered=decode(next.data(),w,h,w,page);
     require(recovered.size()==4 && recovered.front().second==110,"Center clock did not recover");
+    int only=-1;
+    require(decodeDimmed(next.data()+60,w-120,h,w,page,{},&only).empty() && only==110,
+            "isolated center did not report time independently of position");
+    require(decodeDimmed(next.data()+60,w-120,h,w,{}, {},&only).empty() && only<0,
+            "center without a lock started a movie");
+    require(decodeDimmed(next.data()+60,w-120,h,w,"https://example.org/other",{},&only).empty() && only<0,
+            "center for a different movie updated the clock");
 }
 
 // Every permitted URL length must leave the center readable next to the markers.
@@ -212,22 +183,22 @@ void urlLengths() {
         std::string page="https://example.org/";
         page.resize(length,'a');
         std::vector<uint8_t> frame;
-        directFrame(frame,page,86399);
-        auto tags=decode(frame.data(),frameW,frameH,frameW);
-        require(tags.size()==4 && tags.front().url==page && tags.front().second==86399,
-                "URL length breaks the QR layout");
-        const DirectMovie reference(page,false,MovieLayout::centerClock);
-        const DirectMovie compact(page,true,MovieLayout::centerClock);
-        std::vector<uint8_t> grid;
+        const DirectMovie movie(page);
         for(int second:{0,9,10,99,100,999,1000,9999,10000,32109,76543,12345,86399}) {
-            reference.render(frame,second);
-            compact.render(grid,second);
-            require(grid.size()==size_t(frameW/4)*(frameH/4),"Unexpected compact dimensions");
-            for(int y=0;y<frameH;y+=4) for(int x=0;x<frameW;x+=4)
-                require(grid[(y/4)*(frameW/4)+x/4]==frame[y*frameW+x],
+            movie.render(frame,second);
+            require(frame.size()==256*144,"Unexpected movie dimensions");
+            // Compare each pixel of the optimized clock to an independently encoded symbol.
+            char prefix[10];
+            std::snprintf(prefix,sizeof prefix,"V8:%05d:",second);
+            const auto qr=ZXing::QRCode::Writer().setMaskPattern(3)
+                .setErrorCorrectionLevel(ZXing::QRCode::ErrorCorrectionLevel::High)
+                .setMargin(0).encode(prefix+page,0,0);
+            const int n=qr.width(),left=128-n-1,top=68-n-1;
+            for(int y=0;y<2*n;++y) for(int x=0;x<2*n;++x)
+                require(frame[(top+y)*frameW+left+x]==(qr.get(x/2,y/2)?0:255),
                         "Clock digit changes differ from a fresh QR");
         }
-        tags=decode(frame.data(),frameW,frameH,frameW);
+        auto tags=decode(frame.data(),frameW,frameH,frameW);
         require(tags.size()==4 && tags.front().url==page && tags.front().second==86399,
                 "URL length breaks the center clock");
     }
@@ -262,12 +233,33 @@ void playbackClock() {
     require(c.target(15400).seconds<0,"premature whole-second seek on jump");
     c.read(44,15800);
     require(std::abs(c.target(15800).seconds-44.8)<.001,"scrub dwell ignored");
+    require(c.target(15800,true).seconds<0,"sought from a guess despite a continuous clock feed");
+    PlaybackClock jump;
+    jump.read(23,1000);jump.read(24,2000);
+    jump.read(50,2150);
+    for(int i=1;i<=6;++i) jump.read(50,2150+100*i);
+    require(jump.target(2750,true).seconds<0,"used an early timestamp after a seek");
+    jump.read(50,2850);
+    require(std::abs(jump.target(2850,true).seconds-50.85)<.001,
+            "repeated timestamps did not bound a large seek");
+    jump.read(51,2950);
+    require(std::abs(jump.target(3000,true).seconds-51.1)<.001,"did not refine the seek on the next edge");
     c.read(45,15900);
     require(std::abs(c.target(16000).seconds-45.15)<.001,"scrub phase was not reacquired");
+    require(std::abs(c.target(16000,true).seconds-45.15)<.001,"missed a continuous clock transition");
     c.read(2,19900);
     require(c.target(20550).seconds<0,"seek on a delayed whole second after signal loss");
     c.read(3,20100);
-    require(std::abs(c.target(20560).seconds-3.56)<.001,"lost phase after desktop reacquisition");
+    require(std::abs(c.target(20560).seconds-3.56)<.001,"lost phase after scene reacquisition");
+
+    PlaybackClock covered;
+    covered.read(1,1900); covered.read(2,2100);
+    covered.read(7,7530);
+    require(covered.target(10600).motion==Motion::coast &&
+            std::abs(covered.target(10600).seconds-10.6)<.001,"a matching glimpse reset the clock");
+    covered.read(60,11400);
+    require(covered.target(12600).seconds==60 && covered.target(14900).seconds<0,
+            "a single seek signal rewound playback after losing the clock");
 
     // Verify the reconstructed fraction against a separately generated clock.
     for(auto interval:{70,130,250}) {
@@ -288,7 +280,7 @@ void playbackClock() {
         std::cout<<"Clock interval="<<interval<<"ms worst="<<1000*worst<<"ms\n";
     }
 
-    // Start each scrub at a different fraction. A late desktop frame can
+    // Start each scrub at a different fraction. A late scene frame can
     // still show 2 when the current target is already past 3.
     int trials=0,maxWait=0;
     double worst=0;
@@ -345,9 +337,9 @@ std::vector<uint8_t> render(const Camera& cam,const Pose& pose,const std::vector
 // Check that filtering preserves the clock and the pose for both eyes.
 void smallMovieTracking() {
     const std::string page="https://www.netflix.com/watch/81756595";
-    constexpr int w=frameW/4,h=frameH/4;
+    constexpr int w=frameW,h=frameH;
     std::vector<uint8_t> grid;
-    DirectMovie(page,true,MovieLayout::centerClock).render(grid,48);
+    directFrame(grid,page,48);
     std::vector<uint32_t> image(W*H);
     for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
         const double u=std::clamp((x+.5)*w/W-.5,0.,double(w-1));
@@ -371,10 +363,27 @@ void smallMovieTracking() {
             obs[e]=decodeDimmed(raw.data(),1200,1200,1200);
             require(obs[e].size()>=2 && obs[e].front().url==page && obs[e].front().second==48,
                     "Filtered 2 px clock not detected");
+            auto tracked=readCorners(raw.data(),1200,eyes[e],{},pose,page);
+            require(tracked.size()>=3 && tracked.front().second==-1 && tracked.front().url==page,
+                    "projected corners lost or supplied a clock");
+            require(readCorners(raw.data(),1200,eyes[e],{},pose,"https://example.org/other").empty(),
+                    "accepted a different movie in a corner search");
+            require(readCorners(raw.data(),1200,eyes[e],{},pose,{}).empty(),
+                    "corner-only search accepted an unknown page");
         }
         auto fit=solve(eyes,obs);
         require(fit && fit->second==48 && norm(fit->pose.plane.o-pose.plane.o)<.1,
                 "Filtered 2 px board pose");
+        double worst=0;
+        for(auto eye:eyes) {
+            eye.eye.o=eye.eye.o+V3{.25,.05,.1};
+            for(V2 edge:{V2{-.5,.28125},V2{.5,.28125},V2{-.5,-.28125},V2{.5,-.28125}}) {
+                auto p=eye.project(pose.point(edge)),q=eye.project(fit->pose.point(edge));
+                worst=std::max(worst,std::hypot(p.x-q.x,p.y-q.y));
+            }
+        }
+        std::cout<<"Filtered 2px worst after translation="<<worst<<"px\n";
+        require(worst<1,"filtered 2 px screen shifted after translation");
         for(auto& tag:obs[0]) {tag.second=-1;tag.url.clear();}
         fit=solve(eyes,obs);
         require(fit && fit->url==page && fit->second==48,"Center in one eye must supply the clock");
@@ -442,41 +451,176 @@ void movedBoard() {
     require(decodeDimmed(image.data(),w,h,w,page,old).size()==4,"moved board not searched for");
 }
 
+void sceneBounds() {
+    using scene_feed::Bounds;
+    Bounds::Edges left{},right{};
+    require(Bounds::extent(4000,2500,left,right)==2500,"black frame changed view");
+    left.fill(4000);
+    require(Bounds::extent(4000,2500,left,right)==4000,"ignored content beyond crop");
+    left.fill(1985);
+    right.fill(1985);
+    require(Bounds::extent(4000,4000,left,right)==1985,"common cutoff ignored");
+    right.fill(1984);
+    require(Bounds::extent(4000,4000,left,right)==4000,"different eye cutoffs caused a crop");
+    for(unsigned i=0;i<left.size();++i) left[i]=right[i]=1984-i;
+    require(Bounds::extent(4000,4000,left,right)==4000,"curved mask caused a crop");
+    left.fill(0);right.fill(0);
+    left[2]=right[2]=1984;
+    require(Bounds::extent(4000,4000,left,right)==4000,"isolated bright point caused a crop");
+
+    // In symmetric optics, resizing a head-on screen can be mistaken for
+    // moving it further away. The last reliable pose breaks that tie.
+    const Bounds full{2100,2500},scaled{1680,2000};
+    const std::string url="https://example.org/movie";
+    Stereo cameras;
+    const Transform head{{.4,1.6,.2}};
+    const Pose world{{{.6,1.5,-2.4}},2.2};
+    for(const auto actual:{full,scaled}) {
+        Observations obs;
+        for(int i=0;i<2;++i) {
+            auto& cam=cameras[i];
+            cam.eye.o.x=i?.032:-.032;
+            cam.width=1260;
+            cam.height=1500;
+            for(int j=0;j<4;++j) {
+                Tag tag{j,14,{},url,boardChecksum(url)};
+                for(int k=0;k<4;++k) {
+                    auto p=cam.project(head.unrotate(world.point(feature(j,k))-head.o));
+                    tag.pixels[k]={p.x*actual.width/full.width,p.y*actual.height/full.height};
+                }
+                obs[i].push_back(tag);
+            }
+        }
+        auto pick=[&](Bounds hint){return scene_feed::calibratedView(full,hint,cameras,obs,head,&world);};
+        require(pick(scaled)==actual,"resolution change displaced front-facing screen");
+        require(!pick({0,0}) && !pick({full.width+1,full.height}),"invalid bounds accepted");
+        for(auto& eye:obs) eye.resize(1);
+        require(!pick(scaled),"one marker changed the viewport");
+    }
+}
+
+// The first capture has a center and one corner. All later views have
+// one corner apiece. The rays must be transformed with each capture pose.
+void continuousTracking() {
+    const std::string page="https://example.org/watch/1234";
+    Stereo eyes;
+    for(int i=0;i<2;++i) {
+        eyes[i].eye.o.x=i?.0315:-.0315;
+        eyes[i].width=eyes[i].height=1536;
+    }
+    const Pose world{{{.1,1.55,-2.4},{cos(.2),0,-sin(.2)},{0,1,0},{sin(.2),0,cos(.2)}},2.7};
+    auto head=[](double turn) {
+        return Transform{{turn*.12,1.62,-.08},{cos(turn),0,-sin(turn)},{0,1,0},{sin(turn),0,cos(turn)}};
+    };
+    auto capture=[&](const Transform& h,const Pose& pose,int id,bool center=false) {
+        Observations obs;
+        for(int i=0;i<2;++i) {
+            Tag t{id,center?35:-1,{},center?page:"",boardChecksum(page)};
+            for(int k=0;k<4;++k) {
+                auto p=h.unrotate(pose.point(feature(id,k))-h.o);
+                t.pixels[k]=eyes[i].project(p);
+            }
+            obs[i].push_back(t);
+        }
+        return obs;
+    };
+    BoardVisibility visibility;
+    for(int t=0;t<2000;t+=100) {
+        require(!visibility.lost(eyes,head(1.4),world,t,false),"turning away lost the anchor");
+    }
+    for(int t=2000;t<3000;t+=100)
+        require(!visibility.lost(eyes,head(0),world,t,false),"short occlusion lost the anchor");
+    require(!visibility.lost(eyes,head(0),world,3000,true),"one visible marker lost the anchor");
+    for(int t=3100;t<4100;t+=100)
+        require(!visibility.lost(eyes,head(0),world,t,false),"stale misses counted after a marker");
+    require(!visibility.lost(eyes,head(0),world,4600,false),"gap counted as blank observations");
+    bool lost=false;
+    for(int t=4700;t<=5700;t+=100) lost=visibility.lost(eyes,head(0),world,t,false);
+    require(lost,"absent board remained in the center of the view");
+    CornerHistory track;
+    auto right=head(-.28),left=head(.31);
+    auto first=capture(right,world,2,true);
+    auto next=capture(left,world,3);
+    require(!track.observe(eyes,right,first,1000),"one marker opened a new screen");
+    auto fit=track.observe(eyes,left,next,1080);
+    require(fit && fit->markers==2 && fit->second==-1 && fit->url==page &&
+            norm(fit->pose.plane.o-world.plane.o)<.0001,"temporal stereo lock failed");
+    CornerHistory partial;
+    auto monocular=next;
+    monocular[0].clear();
+    require(!partial.observe(eyes,right,first,1000),"opened on one stereo marker");
+    auto combined=partial.observe(eyes,left,monocular,1100);
+    require(combined && combined->stereo && combined->markers==2 && combined->second==-1 &&
+            norm(combined->pose.plane.o-world.plane.o)<.0001,"discarded depth from the preceding stereo pair");
+    const auto tick=partial.clockSample();
+    require(tick && tick->time==1000 && tick->second==35,"first clock replayed at a later time");
+    partial.observe(eyes,left,monocular,1500);
+    require(!partial.clockSample(),"clock survived expired observations");
+    require(!track.observe(eyes,right,first,1020),"stale capture updated the track");
+    double worst=0;
+    for(int i=0;i<120;++i) {
+        const auto h=head(.38*std::sin(.4*i));
+        auto obs=capture(h,world,h.z.x>0?0:1);
+        obs[i%2].clear();
+        auto result=track.observe(eyes,h,obs,1100+16*i,&world);
+        require(result && result->second<0 && result->markers>=1,"one-eye history dropped");
+        worst=std::max(worst,norm(result->pose.plane.o-world.plane.o));
+    }
+    require(worst<1e-6,"head motion moved the world anchor");
+    auto moved=world;
+    moved.plane.o=moved.plane.o+V3{.18,-.09,-.15};
+    auto single=capture(right,moved,1,true);
+    single[0].clear();
+    auto corrected=track.observe(eyes,right,single,3600,&world);
+    require(corrected && corrected->markers==1 && norm(corrected->pose.plane.o-moved.plane.o)<.001 &&
+            dot(corrected->pose.plane.z,world.plane.z)>.999999 && corrected->pose.width==world.width,
+            "single marker did not recover translation at fixed size/orientation");
+    single[1][0].pixels[2].x+=49;
+    require(!track.observe(eyes,right,single,3700,&world),"warped single marker moved the screen");
+    CornerHistory expired;
+    expired.observe(eyes,right,first,1000);
+    require(!expired.observe(eyes,left,next,1800),"expired corner used to start playback");
+    CornerHistory mixed;
+    mixed.observe(eyes,right,first,1000);
+    for(auto& eye:next) eye[0].checksum=boardChecksum("https://example.org/watch/555");
+    require(!mixed.observe(eyes,left,next,1100),"mixed movies across captures");
+    std::cout<<"Head sweep worst displacement="<<worst<<"m\n";
+}
+
 int main(int argc,char** argv) try {
-    if((argc==6 || argc==7 || argc==9) && std::string(argv[1])=="--url-frames") {
+    if(argc==6 && std::string(argv[1])=="--url-frames") {
         int start=std::stoi(argv[3]),step=std::stoi(argv[4]),n=std::stoi(argv[5]);
-        int repeats=argc>=7 ? std::stoi(argv[6]) : 1;
-        // Older movies are 888x496 (v5) or 960x540.
-        int w=argc==9 ? std::stoi(argv[7]) : frameW,h=argc==9 ? std::stoi(argv[8]) : frameH;
-        require(n>0 && n<=1000000 && start>=0 && step>0 && repeats>=1 && repeats<=60 &&
-                w>0 && w<=W && h>0 && h<=H,"Bad frame arguments");
+        constexpr int w=frameW,h=frameH;
+        require(n>0 && n<=86400 && start>=0 && start<86400 && step>0 &&
+                (n-1)<=(86399-start)/step,"Bad frame arguments");
         std::string url=argv[2];
 #ifdef _WIN32
         _setmode(_fileno(stdin),_O_BINARY);
 #endif
         std::vector<uint8_t> bytes(w*h);
-        for(int i=0;i<n;++i) for(int frame=0;frame<repeats;++frame) {
+        for(int i=0;i<n;++i) {
             require(fread(bytes.data(),1,bytes.size(),stdin)==bytes.size(),"Short QR movie");
             auto qr=decode(bytes.data(),w,h,w);
             if(qr.size()!=4) std::cerr<<"second="<<start+i*step<<" markers="<<qr.size()<<std::endl;
             require(qr.size()==4,"Not all four markers decoded");
             for(auto& tag:qr) {
                 require(tag.url==url && tag.second==start+i*step,"Wrong URL or timestamp");
-                const auto center=layouts[tag.layout].center(tag.corner);
+                const auto center=layout.center(tag.corner);
                 const auto a=tag.pixels[0],b=tag.pixels[2];
                 require(std::abs((a.x+b.x)*W/(2*w)-center.x)<5 && std::abs((a.y+b.y)*H/(2*h)-center.y)<5,"Wrong QR quadrant");
             }
-            if(repeats>1 && frame==0 && i%600==0) std::cout<<"verified through t="<<i<<std::endl;
         }
         require(std::getchar()==EOF,"Unexpected extra frames");
-        std::cout<<n*repeats*5<<" QR verified, t="<<start<<".."<<(start+step*(n-1))<<std::endl;
+        std::cout<<n*5<<" QR verified, t="<<start<<".."<<(start+step*(n-1))<<std::endl;
         return 0;
     }
     if(argc!=1) return 2;
-    centerAndClocks();
+    markerPayloads();
     centerClock();
     layoutPositions();
     smallMovieTracking();
+    sceneBounds();
+    continuousTracking();
     playerOverlay();
     movedBoard();
     movieFrames();
@@ -515,29 +659,6 @@ int main(int argc,char** argv) try {
         require(!solve(cams,mono),"unknown monocular scale accepted");
         auto fallback=solve(cams,mono,target.width);
         require(fallback && norm(fallback->pose.plane.o-target.plane.o)<0.025,"known-width monocular pose");
-        auto desktop=cams[0];
-        desktop.left=-0.98;desktop.right=0.93;desktop.top=-0.65;desktop.bottom=0.72;
-        desktop.width=1280;desktop.height=860;
-        auto raw=render(desktop,target,boardPixels);
-        auto tags=decode(raw.data(),desktop.width,desktop.height,desktop.width);
-        auto mapping=calibrate(cams,*result,tags,desktop.width,desktop.height);
-        require(mapping && mapping->rms<2.5,"cropped desktop calibration");
-        auto moved=target;
-        moved.plane.o={-0.20,0.12,-2.50};
-        raw=render(desktop,moved,boardPixels);
-        auto after=decode(raw.data(),desktop.width,desktop.height,desktop.width);
-        auto track=solve({mapping->camera,Camera{}},{after,Tags{}},result->pose.width);
-        require(track.has_value(),"desktop tracking");
-        for(int eye=0;eye<2;++eye) for(int i=0;i<4;++i) {
-            auto a=cams[eye].project(moved.point(feature(i,i)));
-            auto b=cams[eye].project(track->pose.point(feature(i,i)));
-            require(std::hypot(a.x-b.x,a.y-b.y)<5,"tracked corner projection");
-        }
-        tags.front().url="https://example.org/watch/42";
-        require(!calibrate(cams,*result,tags,desktop.width,desktop.height),"mixed desktop URLs");
-        tags.front().url=page;
-        tags.front().pixels[2].x+=45;
-        require(!calibrate(cams,*result,tags,desktop.width,desktop.height),"unrelated desktop view");
         for(auto& eye:obs) std::erase_if(eye,[](auto& tag){return tag.corner==1;});
         require(solve(cams,obs).has_value(),"missing corner");
         for(auto& tag:obs[0]) tag.pixels[1].x+=40;
@@ -569,8 +690,8 @@ int main(int argc,char** argv) try {
         Pose center{{{0.22,0.10,-2.0},{cos(.16),0,-sin(.16)},{0,1,0},{sin(.16),0,cos(.16)}},2.6};
         auto sample=render(tiny,center,board(7,page));
         auto marks=decode(sample.data(),512,512,512);
-        std::cout<<"small desktop tags="<<marks.size()<<std::endl;
-        require(marks.size()>=3,"QR too small for compact desktop view");
+        std::cout<<"small eye buffer tags="<<marks.size()<<std::endl;
+        require(marks.size()>=3,"QR too small for compact eye view");
     }
     std::cout<<"Anchor tests passed\n";
     return 0;

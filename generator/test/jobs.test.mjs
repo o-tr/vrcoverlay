@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setImmediate as tick } from 'node:timers/promises';
 import { createJobs, movieKey } from '../jobs.mjs';
-import { movieFormat } from '../movie-format.mjs';
 import { clock, duration } from '../shared/format.mjs';
 
 const video = { url: 'https://example.org/watch/123', seconds: 10 };
@@ -18,7 +17,7 @@ function fixture(t) {
     async find(key) { return objects.get(key); },
     async upload({ key, seconds, bytes }) {
       assert.equal(objects.has(key), false);
-      const saved = { seconds, bytes, movieUrl: 'https://media.example.net/movies/v6/' + key + '.mp4' };
+      const saved = { seconds, bytes, movieUrl: 'https://media.example.net/movies/v8/' + key + '.webm' };
       objects.set(key, saved);
       return { ...saved, reused: false };
     },
@@ -98,8 +97,9 @@ test('deduplicates by URL even with a different duration, while queued, uploadin
 test('startup removes interrupted current encodes without touching older or unrelated files', async t => {
   const { settings, store } = fixture(t);
   const key = movieKey(video.url);
-  const keep = ['vrc3-' + key + '.part', 'vrc-v4-' + key + '.part', 'vrc-v5-' + key + '.part', 'vrc-v6-other.part', 'unrelated.mp4'];
-  for (const name of [...keep, 'vrc-' + movieFormat.cacheNamespace + '-' + key + '.part']) {
+  const keep = ['vrc3-' + key + '.part', 'vrc-v4-' + key + '.part', 'vrc-v5-' + key + '.part',
+    'vrc-v6-' + key + '.part', 'vrc-v7-webm-2px-' + key + '.part', 'vrc-v8-other.part', 'unrelated.mp4'];
+  for (const name of [...keep, 'vrc-v8-' + key + '.part']) {
     writeFileSync(join(settings.dataDir, name), 'untouched');
   }
   const jobs = createJobs(settings, store, () => assert.fail('no render'));

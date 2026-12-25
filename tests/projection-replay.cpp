@@ -10,7 +10,7 @@
 using namespace anchor;
 
 namespace {
-constexpr int side=1600, w=frameW, h=frameH;
+constexpr int side=1600;
 
 // Independent reference renderer, using the measured lens tangents and IPD.
 // Deliberately independent of the production pixel <-> ray conversion.
@@ -53,13 +53,13 @@ constexpr View views[]={
     {"limit-26",26,0,0,0},
     {"limit-30",30,0,0,0}
 };
-uint8_t bilinear(const std::vector<uint8_t>& image,double x,double y) {
+uint8_t bilinear(const std::vector<uint8_t>& image,int w,int h,double x,double y) {
     x=std::clamp(x-.5,0.,double(w-1));y=std::clamp(y-.5,0.,double(h-1));
     int i=int(x),j=int(y),next=std::min(i+1,w-1);
     auto row=[&](int n) {return std::lerp(double(image[n*w+i]),double(image[n*w+next]),x-i);};
     return uint8_t(std::lerp(row(j),row(std::min(j+1,h-1)),y-j)+.5);
 }
-Tags observe(const std::vector<uint8_t>& movie,const Lens& lens,const Pose& pose) {
+Tags observe(const std::vector<uint8_t>& movie,int w,int h,const Lens& lens,const Pose& pose) {
     std::vector<uint8_t> eye(side*side,40);
     const auto& m=pose.plane;
     auto origin=V3{lens.x,0,0}-m.o;
@@ -74,7 +74,7 @@ Tags observe(const std::vector<uint8_t>& movie,const Lens& lens,const Pose& pose
         auto d=lens.ray(i,j);
         auto q=origin+d*(k/dot(d,m.z));
         double u=w*(.5+dot(q,m.x)/pose.width),v=h*.5-w*dot(q,m.y)/pose.width;
-        if(u>=0 && u<w && v>=0 && v<h) eye[j*side+i]=bilinear(movie,u,v);
+        if(u>=0 && u<w && v>=0 && v<h) eye[j*side+i]=bilinear(movie,w,h,u,v);
     }
     return decode(eye.data(),side,side,side);
 }
@@ -86,6 +86,8 @@ struct Result {
 
 int main(int argc,char** argv) try {
     if(argc!=4) throw std::runtime_error("projection-replay EXPECTED_URL STEP_SECONDS FRAME_COUNT");
+    // Project the native grid directly to avoid artificially sharpening QR modules.
+    constexpr int w=frameW,h=frameH;
     const int step=std::stoi(argv[2]),n=std::stoi(argv[3]);
     if(n<1 || step<1) return 2;
     Stereo cams;
@@ -104,7 +106,7 @@ int main(int argc,char** argv) try {
             // Change the subpixel sampling pattern between movie frames.
             truth.plane.o.x+=.08*sin(.73*i);
             truth.plane.o.y+=.05*cos(1.33*i);
-            Observations marks{observe(pixels,lenses[0],truth),observe(pixels,lenses[1],truth)};
+            Observations marks{observe(pixels,w,h,lenses[0],truth),observe(pixels,w,h,lenses[1],truth)};
             ++r.frames;
             r.both+=marks[0].size()==4 && marks[1].size()==4;
             auto fit=solve(cams,marks);

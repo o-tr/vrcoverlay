@@ -7,7 +7,8 @@ $refs=@(foreach($line in Get-Content -LiteralPath (Join-Path $Folder 'scene.log'
         [pscustomobject]@{start=[long]$Matches[1];since=[long]$Matches[2];offset=[int]$Matches[3]}
     }
 })
-if($refs.Count -ne 3){throw 'Scene did not reach the timeline jump. Check the initial QR lock and overlay in anchor.log and scene.log.'}
+$expectedRefs=3
+if($refs.Count -ne $expectedRefs){throw 'Unexpected scene timeline. Check the references in scene.log.'}
 $firstSeek=0
 $samples=@(foreach($line in Get-Content -LiteralPath (Join-Path $Folder 'anchor.log')){
     if($line -notmatch 'Media Session target=([0-9.]+)s player=(\[.+\]) sent_ms=(\d+) recv_ms=(\d+)(?: motion=(\w+) qr_age_ms=(\d+))?'){continue}
@@ -44,7 +45,8 @@ $samples=@(foreach($line in Get-Content -LiteralPath (Join-Path $Folder 'anchor.
 })
 if(!$firstSeek -or $samples.Count -lt 4){throw 'Incomplete timing log'}
 $samples | Export-Csv -LiteralPath (Join-Path $Folder 'timing.csv') -Encoding utf8NoBOM
-foreach($segment in 'initial','jump','combined'){
+$segments='initial','jump','combined'
+foreach($segment in $segments){
     $group=@($samples | Where-Object {$segment -eq 'combined' -or $_.segment -eq $segment})
     $errors=@($group | Where-Object { $_.settled -and $null -ne $_.drift_s } |
         ForEach-Object {[Math]::Abs($_.drift_s)} | Sort-Object)
@@ -90,13 +92,13 @@ if($edges.Count -or $CheckStereo){
     $edges | Export-Csv -LiteralPath (Join-Path $Folder 'stereo.csv') -Encoding utf8NoBOM
     $ticks=@($edges | Where-Object settled)
     $errors=@($ticks | ForEach-Object {[Math]::Abs($_.delay_ms)} | Sort-Object)
-    if(!$ticks.Count){throw 'No settled color transitions in the SteamVR mirrors'}
+    if(!$ticks.Count){throw 'No settled color transitions in the test display'}
     $mean=[Math]::Round(($errors|Measure-Object -Average).Average,2)
     $bound=($ticks | ForEach-Object {[Math]::Max([Math]::Abs($_.lower_ms),[Math]::Abs($_.upper_ms))} |
         Measure-Object -Maximum).Maximum
     "Stereo ticks=$($ticks.Count) mean_ms=$mean max_ms=$($errors[-1]) max_bracket_ms=$bound"
     if($CheckStereo -and ($ticks.Count -lt 3 -or $bound -gt 500 -or
-       !($ticks | Where-Object segment -eq 'initial') -or !($ticks | Where-Object segment -eq 'jump') -or
+       !($ticks | Where-Object segment -eq 'initial') -or (!($ticks | Where-Object segment -eq 'jump')) -or
        ($ticks | Where-Object {$_.colors -notin 'RG','GB','BR'}))) {
         throw 'Missing or mistimed color transitions in the stereo output'
     }

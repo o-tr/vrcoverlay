@@ -18,32 +18,6 @@ inline void checked(vr::EVROverlayError e) {
     if(e) throw std::runtime_error(vr::VROverlay()->GetOverlayErrorNameFromEnum(e));
 }
 
-struct Mirrors {
-    struct Eye {
-        ID3D11ShaderResourceView* srv{};
-        D3D11_TEXTURE2D_DESC desc{};
-        void acquire(vr::EVREye id,ID3D11Device* device) {
-            void* p=nullptr;
-            auto e=vr::VRCompositor()->GetMirrorTextureD3D11(id,device,&p);
-            if(e || !p) throw std::runtime_error("GetMirrorTextureD3D11 error "+std::to_string(e));
-            srv=static_cast<ID3D11ShaderResourceView*>(p);
-            ComPtr<ID3D11Resource> resource;
-            srv->GetResource(&resource);
-            ComPtr<ID3D11Texture2D> tex;
-            checked(resource.As(&tex));
-            tex->GetDesc(&desc);
-        }
-        ~Eye(){if(srv) vr::VRCompositor()->ReleaseMirrorTextureD3D11(srv);}
-        Eye()=default;
-        Eye(const Eye&)=delete;
-        Eye& operator=(const Eye&)=delete;
-    };
-    Eye eyes[2];
-    void acquire(ID3D11Device* device) {
-        for(int i=0;i<2;++i) eyes[i].acquire(vr::EVREye(i),device);
-    }
-};
-
 inline Camera camera(int index,int width,int height) {
     auto sys=vr::VRSystem();
     auto eye=vr::EVREye(index);
@@ -83,12 +57,12 @@ struct Quad {
         checked(dev->CreateSamplerState(&s,&sampler));
     }
     void draw(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* out,ID3D11ShaderResourceView* in,
-              int w,int h,int x=0,int y=0) const {
+              int w,int h,int x=0,int y=0,float scaleX=1,float scaleY=1) const {
         ctx->VSSetShader(vs.Get(),nullptr,0);
         ctx->PSSetShader(ps.Get(),nullptr,0);
         ctx->PSSetSamplers(0,1,sampler.GetAddressOf());
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        D3D11_VIEWPORT vp{float(x),float(y),float(w),float(h),0,1};
+        D3D11_VIEWPORT vp{float(x),float(y),w*scaleX,h*scaleY,0,1};
         ctx->RSSetViewports(1,&vp);
         ctx->OMSetRenderTargets(1,&out,nullptr);
         ctx->PSSetShaderResources(0,1,&in);

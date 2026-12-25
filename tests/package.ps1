@@ -28,6 +28,7 @@ foreach($text in @([Text.Encoding]::UTF8.GetString($bytes),
                    [Text.Encoding]::Unicode.GetString($bytes,1,$bytes.Length-1))) {
     $paths=$text.Replace('/','\')
     if($paths -match '[A-Za-z]:\\Users\\' -or
+       $paths -match '[A-Za-z]:\\[^\x00\r\n]{0,200}\\cppwinrt\\winrt\\' -or
        $paths.Contains("$project\",[StringComparison]::OrdinalIgnoreCase) -or
        $paths.Contains("$buildRoot\",[StringComparison]::OrdinalIgnoreCase)) {
         throw 'Local path in vrcoverlay.exe. Rebuild Release with source path mapping before packaging.'

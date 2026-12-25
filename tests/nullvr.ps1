@@ -1,40 +1,84 @@
-param([switch]$Interactive,[switch]$Anchor,[switch]$Evidence,[switch]$Showcase,[switch]$Record,[switch]$Direct,
+param([switch]$Interactive,[switch]$Evidence,[switch]$Showcase,[switch]$Record,[switch]$Direct,
+      [switch]$Isolated,[switch]$Sweep,[switch]$Bgra,[switch]$FullSize,[switch]$OffAxis,[switch]$MissingInput,
+      [int]$ResizeWidth=0,[int]$ResizeHeight=0,[switch]$DynamicResolution,[switch]$ReuseTexture,[switch]$IgnoreRecommendation,
+      [switch]$RestartViewer,
+      [ValidateRange(512,4096)][int]$EyeWidth=1536,[ValidateRange(512,4096)][int]$EyeHeight=1536,
       [string]$Build=(Join-Path $PSScriptRoot '../build'),[switch]$Hold,[switch]$SeekOnly,[ValidateRange(0,3600)][int]$PreviewSeconds=0)
-$Direct=$Direct -or $Hold -or ($Anchor -and !$Interactive -and !$Showcase -and !$Record)
+$Direct=$Direct -or $Sweep -or $Hold -or (!$Interactive -and !$Showcase -and !$Record)
+if(!$Isolated){throw 'Run only with -Isolated and the private test runtime'}
+if($RestartViewer -and (!$Direct -or $MissingInput)){throw 'The viewer restart test needs the isolated direct scene and its input'}
+if($Sweep -and $Hold){throw 'Choose -Sweep or -Hold'}
+if(($ReuseTexture -or $IgnoreRecommendation) -and !$DynamicResolution){throw 'Use -ReuseTexture or -IgnoreRecommendation with -DynamicResolution'}
+if($ReuseTexture -and $IgnoreRecommendation){throw 'Choose -ReuseTexture or -IgnoreRecommendation'}
+if($DynamicResolution) {
+    if(!$Direct -or $MissingInput -or $ResizeWidth -or $ResizeHeight){throw 'Use -DynamicResolution with a direct test and no manual resize'}
+    if($EyeWidth -lt 640 -or $EyeHeight -lt 640 -or $EyeWidth%4 -or $EyeHeight%4){throw 'Use multiples of four >= 640 for the resolution cycle'}
+    $FullSize=$true
+}
+if($MissingInput -and (!$Direct -or $Hold -or $Sweep)){throw 'Missing input requires the direct test'}
+if(($ResizeWidth -or $ResizeHeight) -and ($ResizeWidth -lt 512 -or $ResizeWidth -gt 4096 -or
+   $ResizeHeight -lt 512 -or $ResizeHeight -gt 4096 -or !$Direct)){throw 'Specify a valid second eye size for a direct test'}
 if($SeekOnly -and !$Direct){throw 'Use -SeekOnly with -Direct or -Hold'}
 $Showcase=$Showcase -or $Record
 $raw=$null
-$Anchor=$Anchor -or $Showcase -or $Direct
 if($Direct -and ($Interactive -or $Showcase)){throw 'Use -Direct separately'}
-if($Showcase -and $Interactive){throw 'Choose -Showcase or -Anchor -Interactive'}
+if($Showcase -and $Interactive){throw 'Choose -Showcase or -Interactive'}
 $ErrorActionPreference='Stop'
 $base=(Resolve-Path -LiteralPath $Build).Path
 $bin=Join-Path $base Release
-$exe=(Resolve-Path "$bin/vr-mirror.exe").Path
-$vr=(Get-Content "$env:LOCALAPPDATA/openvr/openvrpaths.vrpath" -Raw | ConvertFrom-Json).runtime[0]
-if(!(Test-Path "$vr/drivers/null/bin/win64/driver_null.dll")){throw 'SteamVR Null Driver not installed'}
-if(Get-Process vrserver,vrmonitor,vrcompositor,vrstartup,steamvr_room_setup -ErrorAction SilentlyContinue){throw 'Close the running SteamVR session first.'}
-$root=[IO.Path]::GetFullPath("$base/nullvr")
+$driver='sweep'
+$env:VRCOVERLAY_TEST_SESSION=$null
+$env:VR_OVERLAY_TEST_ROOT=$null
+# Accept only the prepared local test fixture. No driver or add-on is
+# ever registered or copied into an installed SteamVR installation.
+$work=[IO.Path]::GetFullPath("$PSScriptRoot/../build/motion-test")
+$vr=Join-Path $work 'runtime'
+$root=Join-Path $work 'null-test'
+foreach($p in @((Split-Path $work),$work,$vr,"$vr/bin","$vr/bin/win64","$vr/drivers",$root)) {
+    if((Test-Path -LiteralPath $p) -and (Get-Item -LiteralPath $p).LinkType){throw 'Unexpected link in fixture'}
+}
+if((Get-ChildItem -LiteralPath "$vr/drivers" -Directory).Name | Where-Object {$_ -notin 'null','sweep'}) {
+    throw 'Only dummy drivers are allowed in the test runtime'
+}
+$hasAddon=Test-Path -LiteralPath "$vr/bin/win64/VRCOverlay.addon64"
+if($MissingInput -eq $hasAddon){throw 'Check the add-on presence in the test runtime'}
+$env:VR_RUNTIME_PATH=$vr
+$env:VR_OVERRIDE=$vr
+$env:VR_OVERLAY_TEST_ROOT=$root
+$env:VRCOVERLAY_TEST_SESSION=[guid]::NewGuid().ToString('N')
+$env:VRCOVERLAY_TEST_OFF_AXIS=if($OffAxis){'1'}else{$null}
+$env:VRCOVERLAY_TEST_DYNAMIC=if($DynamicResolution){'1'}else{$null}
+$env:VRCOVERLAY_TEST_RECOMMENDED=if($FullSize){"$([Math]::Max($EyeWidth,$ResizeWidth))x$([Math]::Max($EyeHeight,$ResizeHeight))"}else{$null}
+if(!(Test-Path "$vr/drivers/$driver/bin/win64/driver_$driver.dll")){throw "Missing $driver test driver"}
+foreach($p in @(Get-Process vrserver,vrmonitor,vrcompositor,vrstartup,steamvr_room_setup -ErrorAction SilentlyContinue)) {
+    if(!$p.HasExited){throw 'Close the running SteamVR session first.'}
+}
 $env:VR_PATHREG_OVERRIDE="$root/openvrpaths.vrpath"
 $env:VR_CONFIG_PATH="$root/config"
 $env:VR_LOG_PATH="$root/logs"
 New-Item -ItemType Directory -Force $env:VR_CONFIG_PATH,$env:VR_LOG_PATH | Out-Null
 @{config=@($env:VR_CONFIG_PATH);runtime=@($vr);log=@($env:VR_LOG_PATH);external_drivers=@();version=1;jsonid='vrpathreg'} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM $env:VR_PATHREG_OVERRIDE
-@{
+$settings=@{
     steamvr=@{
-        forcedDriver='null';requireHmd=$false;activateMultipleDrivers=$false;enableHomeApp=$false
+        forcedDriver=$driver;requireHmd=$false;activateMultipleDrivers=$false;enableHomeApp=$false
         startOverlayAppsFromDashboard=$false;startDashboardFromAppLaunch=$false;startMonitorFromAppLaunch=$false
         # Keep the synthetic QR scene visible during test startup stalls.
         doNotFadeToGrid=$true
     }
-    driver_null=@{enable=$true;windowWidth=1280;windowHeight=720;renderWidth=1024;renderHeight=1024;displayFrequency=90.0}
+    driver_sweep=@{enable=$true}
+    driver_null=@{enable=$false}
     dashboard=@{enableDashboard=$false}
     notifications=@{DoNotDisturb=$true}
     power=@{pauseCompositorOnStandby=$false}
-} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM "$env:VR_CONFIG_PATH/steamvr.vrsettings"
+}
+if($DynamicResolution) {
+    $settings.steamvr.supersampleManualOverride=$true
+    $settings.steamvr.supersampleScale=1.0
+}
+$settings | ConvertTo-Json | Set-Content -Encoding utf8NoBOM "$env:VR_CONFIG_PATH/steamvr.vrsettings"
 $paths=& "$vr/bin/win64/vrpathreg.exe" show
 if(!($paths -like "Config path = $root*") -or !($paths -like "Log path = $root*")){throw 'Path isolation unavailable'}
-$paths
+if($Isolated -and !($paths -like "Runtime path = $vr*")){throw 'Unexpected runtime path'}
 function Stop-TestRuntime {
     $server=Get-Process -Name vrserver -ErrorAction SilentlyContinue
     if(!$server -or $server.Count -gt 1 -or $server.StartTime -lt $started){return}
@@ -54,6 +98,14 @@ function Stop-TestRuntime {
     }
     if(!$server.WaitForExit(4000)){Write-Warning 'Close the SteamVR status window before using a physical HMD.'}
     $null=$monitor.WaitForExit(4000)
+    # A monitor may restart itself. Only shut down the process created
+    # by this test, with a matching runtime, start time and session log.
+    foreach($extra in Get-Process -Name vrmonitor -ErrorAction SilentlyContinue) {
+        if($extra.StartTime -lt $started -or $extra.Path -ne (Join-Path $vr 'bin\win64\vrmonitor.exe')){continue}
+        if(!(Select-String -LiteralPath "$root/logs/vrserver.txt" -SimpleMatch -Quiet -Pattern "(VRApplication_VRMonitor) (Args: ) $($extra.Id) ")){continue}
+        $null=$extra.CloseMainWindow()
+        if(!$extra.WaitForExit(4000)){Write-Warning 'The private SteamVR test monitor is still running.'}
+    }
     foreach($room in Get-Process -Name steamvr_room_setup -ErrorAction SilentlyContinue) {
         if($room.StartTime -lt $started -or
            $room.Path -ne (Join-Path $vr 'tools\steamvr_room_setup\win64\steamvr_room_setup.exe')){continue}
@@ -65,137 +117,198 @@ function Stop-TestRuntime {
 }
 $started=Get-Date
 try {
-    if($Anchor) {
-        if($Direct) {
-            foreach($csv in 'timing.csv','stereo.csv') {
-                Set-Content -LiteralPath (Join-Path $root $csv) -Value '' -NoNewline
-            }
+    if($Direct) {
+        foreach($csv in 'timing.csv','stereo.csv') {
+            Set-Content -LiteralPath (Join-Path $root $csv) -Value '' -NoNewline
         }
-        $sceneExe=Join-Path $bin 'anchor-scene.exe'
-        $sceneArgs=@()
-        if($Interactive){$sceneArgs+=@('--seconds',"$PreviewSeconds")}
-        if($Showcase) {
-            $sceneArgs+=@('--showcase','--evidence',('"{0}"' -f $root))
-            if($Record) {
-                $null=Get-Command ffmpeg
-                $raw=[System.IO.Path]::GetTempFileName()
-                $sceneArgs+=@('--record',('"{0}"' -f $raw))
-            }
-        } elseif(!$Interactive) {
-            $sceneArgs+=if($Hold){'--hold-test'}else{'--direct-test'}
-            if($Evidence){$sceneArgs+=@('--evidence',('"{0}"' -f $root))}
+    }
+    if($Sweep){Set-Content -LiteralPath "$root/optical.log" -Value '' -NoNewline}
+    $sceneExe=Join-Path $bin 'anchor-scene.exe'
+    $sceneArgs=@('--eye-size',"$EyeWidth","$EyeHeight")
+    if($Bgra){$sceneArgs+='--bgra'}
+    if($DynamicResolution){$sceneArgs+='--dynamic-resolution'}
+    if($ReuseTexture){$sceneArgs+='--reuse-texture'}
+    if($IgnoreRecommendation){$sceneArgs+='--ignore-recommendation'}
+    if($ResizeWidth){$sceneArgs+=@('--resize',"$ResizeWidth","$ResizeHeight")}
+    if($Interactive){$sceneArgs+=@('--seconds',"$PreviewSeconds")}
+    if($Showcase) {
+        $sceneArgs+=@('--showcase','--evidence',('"{0}"' -f $root))
+        if($Record) {
+            $null=Get-Command ffmpeg
+            $raw=[System.IO.Path]::GetTempFileName()
+            $sceneArgs+=@('--record',('"{0}"' -f $raw))
         }
-        $scene=Start-Process $sceneExe -ArgumentList $sceneArgs -WindowStyle Hidden -PassThru -RedirectStandardError "$root/scene-error.txt" -RedirectStandardOutput "$root/scene.log"
-        $deadline=[datetime]::Now.AddSeconds(40)
-        while(!(Select-String -Path "$root/scene.log" -Pattern 'HMD=Null' -Quiet -ErrorAction SilentlyContinue)) {
-            if($scene.HasExited -or [datetime]::Now -gt $deadline) {
-                Get-Content "$root/scene-error.txt"
-                throw "Null driver did not start. See $root/scene-error.txt"
-            }
-            Start-Sleep -Milliseconds 200
+    } elseif(!$Interactive) {
+        $sceneArgs+=if($Sweep){'--sweep-test'}elseif($Hold){'--hold-test'}else{'--direct-test'}
+        if($Evidence){$sceneArgs+=@('--evidence',('"{0}"' -f $root))}
+    }
+    $scene=Start-Process $sceneExe -ArgumentList $sceneArgs -WindowStyle Hidden -PassThru -RedirectStandardError "$root/scene-error.txt" -RedirectStandardOutput "$root/scene.log"
+    $deadline=[datetime]::Now.AddSeconds(40)
+
+    $expectedModel='HMD=VRCOverlay Test HMD'
+    while(!(Select-String -Path "$root/scene.log" -Pattern $expectedModel -Quiet -ErrorAction SilentlyContinue)) {
+        if($scene.HasExited -or [datetime]::Now -gt $deadline) {
+            Get-Content "$root/scene-error.txt"
+            throw "Null driver did not start. See $root/scene-error.txt"
         }
-        Start-Sleep -Milliseconds 900
-        $testRules=Join-Path $root 'test-patterns.txt'
-        $page=if($Showcase){'showcase.html'}else{'index.html'}
-        "https://qr.vrcoverlay.test/$page" | Set-Content -LiteralPath $testRules -Encoding utf8NoBOM
-        $playerArgs=@('--qr-patterns',('"{0}"' -f $testRules))
-        if($Interactive) {
-            $playerArgs+=@('--scene-columns','3','--no-preview','--exit-with-scene')
-        } else {
-            $playerArgs+='--probe'
-            if($SeekOnly){$playerArgs+=@('--seek-only','--content-seconds','66')}
+        Start-Sleep -Milliseconds 200
+    }
+    if($Isolated) {
+        $runtimeProcesses=@(Get-Process -Name vrcompositor,vrserver -ErrorAction Stop)
+        foreach($proc in $runtimeProcesses) {
+            if($proc.Path -ne (Join-Path $vr "bin/win64/$($proc.Name).exe")){throw 'Unexpected active runtime'}
         }
-        $player=Start-Process "$bin/vrcoverlay.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/anchor.log" -RedirectStandardError "$root/anchor-err.log"
-        if($Interactive) {
-            Write-Host 'Arrows: move, Q/E: turn, W/S: depth, H: hide, C: 4/3/1 QR codes, Esc: exit'
-            $deadline=[datetime]::Now.AddSeconds($PreviewSeconds+5)
-            while(!$scene.HasExited -and !$player.HasExited){
-                if($PreviewSeconds -gt 0 -and [datetime]::Now -gt $deadline){break}
-                Start-Sleep -Milliseconds 300
-            }
-            foreach($app in $scene,$player) {
-                if(!$app.HasExited){$null=$app.CloseMainWindow();$null=$app.WaitForExit(3000)}
-            }
-        } else {
-            if(!$Showcase) {
-                $deadline=[datetime]::Now.AddSeconds(11)
-                while(!(Select-String -Path "$root/anchor.log" -Pattern "Opening QR player" -Quiet -ErrorAction SilentlyContinue)) {
-                    if($player.HasExited -or [datetime]::Now -gt $deadline){break}
-                    Start-Sleep -Milliseconds 200
-                }
-                if($scene.HasExited -or $player.HasExited){throw 'The test scene or overlay exited before desktop verification'}
-                & "$bin/vrcoverlay.exe" --scene-view --probe > "$root/desktop.log"
-                $desktopStatus=$LASTEXITCODE
-                Get-Content "$root/desktop.log" -Tail 2
-            }
-            if(!$player.WaitForExit(30000) -or !$scene.WaitForExit(12000)){throw 'Anchor test timeout'}
+    }
+    $testRules=Join-Path $root 'test-patterns.txt'
+    $page=if($Showcase){'showcase.html'}else{'index.html'}
+    "https://qr.vrcoverlay.test/$page" | Set-Content -LiteralPath $testRules -Encoding utf8NoBOM
+    $playerArgs=@('--qr-patterns',('"{0}"' -f $testRules))
+    if($Interactive) {
+        $playerArgs+=@('--no-preview','--exit-with-scene')
+    } else {
+        $playerArgs+='--probe'
+        if($SeekOnly){$playerArgs+=@('--seek-only','--content-seconds','66')}
+    }
+    $startupLog=''
+    if($RestartViewer) {
+        # Stop only our disposable test client, before a WebView opens.
+        # The producer must recover even though the client cannot detach.
+        $client=Start-Process "$bin/vrcoverlay.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/first.log" -RedirectStandardError "$root/first-err.log"
+        $deadline=[datetime]::Now.AddSeconds(10)
+        while(!(Select-String -LiteralPath "$root/first.log" -Pattern '^Anchor t=[012] QR' -Quiet)) {
+            if($client.HasExited -or $scene.HasExited -or [datetime]::Now -gt $deadline){throw 'No active test viewer'}
+            Start-Sleep -Milliseconds 25
         }
-        Get-Content "$root/scene.log" -Tail 9
-        Get-Content "$root/anchor.log" | Select-String -Pattern 'Anchor|Searching|Opening QR player|Scene view|Desktop calibrated|Holding'
-        Get-Content "$root/anchor-err.log","$root/scene-error.txt" -Tail 5
-        "scene=$($scene.ExitCode) player=$($player.ExitCode)"
-        $status=[int]($scene.ExitCode -or $player.ExitCode)
-        if($Record -and !$status) {
-            & ffmpeg -v error -y -f rawvideo -video_size 1280x400 -framerate 24 -pixel_format rgba -i $raw -c:v libx264 -crf 15 -preset fast -pix_fmt yuv420p -movflags +faststart "$root/comparison.mp4"
-            if($LASTEXITCODE){throw 'Comparison encoding failed'}
-            Write-Host "Recorded $root/comparison.mp4"
+        if($client.HasExited -or $client.Path -ne (Join-Path $bin 'vrcoverlay.exe') -or
+           (Select-String -LiteralPath "$root/first.log" -Pattern 'Opening QR player' -Quiet)){throw 'Unexpected first viewer state'}
+        Stop-Process -InputObject $client -Force
+        if(!$client.WaitForExit(5000)){throw 'Test client did not exit'}
+        $startupLog=Get-Content -LiteralPath "$root/first.log" -Raw
+        Write-Host 'Stopped the first test viewer during active GPU input.'
+    }
+    $player=Start-Process "$bin/vrcoverlay.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/anchor.log" -RedirectStandardError "$root/anchor-err.log"
+    if($Interactive) {
+        Write-Host 'Arrows: move, Q/E: turn, W/S: depth, H: hide, C: 4/3/1 QR codes, Esc: exit'
+        $deadline=[datetime]::Now.AddSeconds($PreviewSeconds+5)
+        while(!$scene.HasExited -and !$player.HasExited){
+            if($PreviewSeconds -gt 0 -and [datetime]::Now -gt $deadline){break}
+            Start-Sleep -Milliseconds 300
         }
-        if($Interactive -and $PreviewSeconds -ge 6 -and !(Select-String -Path "$root/anchor.log" -Pattern 'm desktop' -Quiet)) {
-            Write-Warning 'Interactive view was not tracked'
-            $status=1
-        }
-        if(!$Interactive -and !$Showcase) {
-            $expectedTags=if($Hold){1}else{4}
-            if($desktopStatus -or !(Select-String -Path "$root/desktop.log" -Pattern "tags=$expectedTags vivid=0" -Quiet)) {
-                Write-Warning 'No clean desktop signal'
-                $status=1
-            }
-            $log=Get-Content "$root/anchor.log" -Raw
-            $opens=@(Select-String -Path "$root/anchor.log" -Pattern 'Opening QR player')
-            if($Direct) {
-                $timing=Get-Content "$root/anchor.log" | Select-String -Pattern 'Media Session target='
-                $timing
-                $calls=[regex]::Matches($log,'Media Session target=([\d.]+)s player=\["called",')
-                if($SeekOnly -and ($log -match '\["adjusting",' -or $log -notmatch '\["content",')) {
-                    throw 'Expected a content check and no rate adjustment'
-                }
-                # A speed correction may still be in progress. Independently
-                # verify every settled sample below against the scene clock.
-                $verified=[regex]::Matches($log,'Media Session target=([\d.]+)s player=\["(?:aligned|adjusting)",([\d.]+),')
-                $early=$false
-                $late=$false
-                foreach($hit in $verified){
-                    $goal=[double]$hit.Groups[1].Value
-                    $at=[double]$hit.Groups[2].Value
-                    if([Math]::Abs($goal-$at) -gt 5){throw 'Invalid alignment report'}
-                    if($goal -ge 23 -and $goal -lt 40){$early=$true}
-                    if(($Hold -and $goal -lt 20) -or (!$Hold -and $goal -ge 40)){$late=$true}
-                }
-                $single=if($Hold){'Anchor t=\d+ desktop=1 holding pose'}else{'Anchor t=4\d desktop=1 holding pose'}
-                if($calls.Count -lt 2 -or !$early -or !$late -or $opens.Count -ne 1 -or
-                   $log -notmatch '(?s)Anchor t=[012] QR.*Anchor t=2\d QR.*Opening QR player' -or
-                   $log -notmatch $single) {
-                    Write-Warning 'Direct URL validation or seek verification failed'
-                    $status=1
-                }
-                & "$PSScriptRoot/measure-sync.ps1" -Folder $root -Check -CheckStereo
-            }
-            if($Hold) {
-                if($log -match 'Desktop calibrated' -or $log -match '(?s)Opening QR player.*Anchor hidden' -or
-                   $log -notmatch '(?s)motion=coast.*desktop=1 holding pose.*motion=running.*motion=coast' -or
-                   $log -notmatch '(?s)Opening QR player.*desktop=1 holding pose.*desktop=4 holding pose') {
-                    Write-Warning 'Expected a stable world pose during desktop signal loss'
-                    $status=1
-                }
-            } elseif($log -notmatch "(?s)Opening QR player.*desktop=[34].*m desktop.*desktop=1 holding pose.*Anchor hidden.*m desktop" -or $log -match 'Holding world pose') {
-                Write-Warning 'Full-screen desktop tracking not confirmed'
-                $status=1
-            }
+        foreach($app in $scene,$player) {
+            if(!$app.HasExited){$null=$app.CloseMainWindow();$null=$app.WaitForExit(3000)}
         }
     } else {
-        $mode=if($Interactive){'--scene'}else{'--scene-test'}
-        & $exe $mode
-        $status=$LASTEXITCODE
+        if(!$scene.WaitForExit(30000)){throw 'Test scene timeout'}
+        foreach($proc in $runtimeProcesses) {
+            if($proc.HasExited){throw 'SteamVR process exited during the test'}
+        }
+        if(!$player.WaitForExit(12000)){throw 'Anchor test timeout'}
+        Write-Host 'Original compositor and server survived the scene.'
+    }
+    Get-Content "$root/scene.log" -Tail 9
+    Get-Content "$root/anchor.log" | Select-String -Pattern 'Anchor|Searching|Opening QR player|Source:'
+    Get-Content "$root/anchor-err.log","$root/scene-error.txt" -Tail 5
+    "scene=$($scene.ExitCode) player=$($player.ExitCode)"
+    $status=[int]($scene.ExitCode -or $player.ExitCode)
+    if($Record -and !$status) {
+        & ffmpeg -v error -y -f rawvideo -video_size 1280x400 -framerate 24 -pixel_format rgba -i $raw -c:v libx264 -crf 15 -preset fast -pix_fmt yuv420p -movflags +faststart "$root/comparison.mp4"
+        if($LASTEXITCODE){throw 'Comparison encoding failed'}
+        Write-Host "Recorded $root/comparison.mp4"
+    }
+    if($Interactive -and $PreviewSeconds -ge 6 -and !(Select-String -Path "$root/anchor.log" -Pattern 'Anchor in standing space' -Quiet)) {
+        Write-Warning 'Interactive view was not tracked'
+        $status=1
+    }
+    if($MissingInput) {
+        $log=Get-Content -LiteralPath "$root/anchor.log" -Raw
+        if($scene.ExitCode -ne 4 -or $player.ExitCode -ne 7 -or
+           $log -notmatch 'Source: waiting for SteamVR scene input' -or
+           $log -match 'Anchor locked|Opening QR player|Source: (add-on connected|pre-composition GPU stereo)' -or
+           !(Select-String -LiteralPath "$root/scene.log" -Quiet -Pattern 'Before playback left_white=[1-9][0-9]{4,} .*scene=1')){
+            throw 'Expected a visible synthetic board with no input, tracking or playback'
+        }
+        Write-Host 'No add-on: no fallback image, no anchor and no playback.'
+        $status=0
+    } elseif(!$Interactive -and !$Showcase) {
+        $log=Get-Content "$root/anchor.log" -Raw
+        $opens=@(Select-String -Path "$root/anchor.log" -Pattern 'Opening QR player')
+        if($opens.Count -ne 1 -or ($startupLog+$log) -notmatch '(?s)Anchor t=[012] QR.*Anchor t=2\d QR.*Opening QR player') {
+            throw 'Expected a blocked path, then exactly one authorized player'
+        }
+        if($log -notmatch 'Source: pre-composition GPU stereo' -or $log -notmatch "Source: eye ${EyeWidth}x${EyeHeight},"){
+            throw 'Unexpected scene input or eye dimensions'
+        }
+        if($ResizeWidth -and ($log -notmatch "Source: eye ${ResizeWidth}x${ResizeHeight}," -or
+           $log -match '(?s)Opening QR player.*?Source: scene input lost')) {
+            throw 'The viewer did not adapt to a change in eye dimensions'
+        }
+        if($FullSize -and $log -notmatch "Source: eye ${EyeWidth}x${EyeHeight}, view ${EyeWidth}x${EyeHeight},") {
+            throw 'Full eye image was not received'
+        }
+        if($FullSize -and (!$DynamicResolution -or $IgnoreRecommendation) -and ($log -match 'Source: eye (\d+x\d+), view (?!\1,)')) {
+            throw 'Unexpected clipping of an eye buffer'
+        }
+        if($DynamicResolution) {
+            $report=Get-Content -LiteralPath "$root/scene.log" -Raw
+            $steps=[regex]::Matches($report,'(?m)^Resolution eye=(\d+x\d+) view=(\d+x\d+) recommended=(\d+x\d+) at_ms=(\d+)')
+            $notices=[regex]::Matches($log,'(?m)^Source: recommended (\d+x\d+) at_ms=(\d+)')
+            if($steps.Count -ne 7 -or $notices.Count -ne 6 -or $log -match '(?s)Opening QR player.*Source: (scene input lost|add-on disconnected)'){
+                throw 'Missing resolution changes or lost the GPU input'
+            }
+            $initial="${EyeWidth}x${EyeHeight}"
+            for($i=0;$i -lt $steps.Count;$i++){
+                $values=$steps[$i].Groups
+                $suggested=$values[3].Value
+                $expected=if($IgnoreRecommendation){$initial}else{$suggested}
+                $buffer=if($ReuseTexture){$initial}else{$expected}
+                if($values[1].Value -ne $buffer -or $values[2].Value -ne $expected -or
+                   ($i -and $notices[$i-1].Groups[1].Value -ne $suggested)){throw 'Unexpected size or resolution change order'}
+            }
+            if($steps[6].Groups[3].Value -ne $initial){throw 'Resolution did not return to the initial size'}
+            if($Hold) {
+                # While only a single corner remains, a change must hold
+                # the old pose until the board is measurable again.
+                $visible=$report.Substring($steps[1].Index)
+                $overlap=@(foreach($pair in [regex]::Matches($visible,'overlap\(L,R\)=([\d.]+),([\d.]+)')){
+                    [Math]::Min([double]$pair.Groups[1].Value,[double]$pair.Groups[2].Value)
+                })
+                $min=($overlap | Measure-Object -Minimum).Minimum
+                if($overlap.Count -lt 30 -or $min -lt .985){throw "Misalignment after resize, minimum overlap $min"}
+                Write-Host "Six resolution changes, $($overlap.Count) stereo checks, minimum overlap $min"
+            }
+        }
+        if($OffAxis -and !(Select-String -LiteralPath "$root/scene.log" -Quiet -Pattern 'Test projection 0 bounds=-1\.14,0\.93,-0\.98,1\.09 origin=-0\.0345')){
+            throw 'The test did not use the requested off-axis projection'
+        }
+        if($Sweep) {
+            Get-Content -LiteralPath "$root/optical.log"
+            if(!(Select-String -Path "$root/optical.log" -Pattern '^Optical pass$' -Quiet)){
+                throw 'Synthetic HMD output failed the edge alignment test'
+            }
+            if($log -match '(?s)Opening QR player.*Anchor hidden'){
+                throw 'Head movement displaced a stationary screen'
+            }
+        } else {
+            if($SeekOnly -and ($log -match '\["adjusting",' -or $log -notmatch '\["content",')) {
+                throw 'Expected a content check and no rate adjustment'
+            }
+            if($log -notmatch 'QR L=1 R=1 .*markers=1'){
+                throw 'Expected tracking through an opaque movie with one visible corner'
+            }
+            if($Hold) {
+                $sequence=if($DynamicResolution){'(?s)Opening QR player.*Source: recommended.*markers=4.*markers=1'}else{'(?s)Opening QR player.*markers=1.*markers=4.*markers=1'}
+                if($log -match '(?s)Opening QR player.*Anchor hidden' -or
+                   $log -notmatch $sequence){
+                    throw 'The anchor must survive the loss and return of the center'
+                }
+                if($log -notmatch '(?s)motion=coast.*Anchor center clock t=\d+ markers=0.*motion=running.*motion=coast'){
+                    throw 'Missing coast / reacquire / coast transition'
+                }
+            } elseif($log -notmatch '(?s)Opening QR player.*markers=1.*Anchor hidden.*Anchor locked'){
+                throw 'Missing hide and reacquire sequence'
+            }
+            & "$PSScriptRoot/measure-sync.ps1" -Folder $root -Check -CheckStereo
+        }
     }
 } finally {
     Stop-TestRuntime

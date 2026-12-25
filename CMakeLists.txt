@@ -5,6 +5,13 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/version.txt" CONTENT "${PROJEC
 # Use the same version for the Windows file properties and the release ZIP.
 function(vrc_version target filename description)
     set(rc "${CMAKE_CURRENT_BINARY_DIR}/${target}-version.rc")
+    get_target_property(kind ${target} TYPE)
+    set(original "${filename}.exe")
+    set(filetype VFT_APP)
+    if(kind STREQUAL "MODULE_LIBRARY")
+        set(original "${filename}")
+        set(filetype VFT_DLL)
+    endif()
     configure_file(cmake/version.rc.in "${rc}" @ONLY)
     target_sources(${target} PRIVATE "${rc}")
 endfunction()
@@ -21,6 +28,7 @@ set(BUILD_SHARED_LIBS OFF)
 # WinRT source locations and ZXing errors embed compiler input paths.
 # Map both the checkout and the extracted dependency tree in release builds.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" source_root)
     file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" binary_root)
     add_compile_options(
@@ -62,7 +70,7 @@ add_executable(preview-tests tests/preview-tests.cpp)
 target_link_libraries(preview-tests PRIVATE anchor windowsapp)
 target_compile_options(preview-tests PRIVATE /utf-8 /EHsc /W4)
 add_test(NAME preview-login COMMAND preview-tests "${CMAKE_CURRENT_SOURCE_DIR}/url-patterns.txt")
-add_executable(phase0 main.cpp)
+add_executable(phase0 main.cpp cmake/utf8.manifest)
 add_dependencies(phase0 playback-patterns)
 set_target_properties(phase0 PROPERTIES OUTPUT_NAME vrcoverlay)
 set(WEBVIEW_SDK "${CMAKE_CURRENT_SOURCE_DIR}/vendor/webview2/build/native")
@@ -71,7 +79,10 @@ target_include_directories(phase0 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(phase0 PRIVATE "${WEBVIEW_SDK}/x64/WebView2LoaderStatic.lib" version shlwapi)
 target_compile_features(phase0 PRIVATE cxx_std_20)
 target_compile_options(phase0 PRIVATE /utf-8 /EHsc /W4)
-target_compile_definitions(phase0 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+# C++/WinRT otherwise embeds the SDK's absolute install paths in HRESULTs.
+# Keep source locations available for local debugging.
+target_compile_definitions(phase0 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+    "$<$<CONFIG:Release>:WINRT_NO_SOURCE_LOCATION>")
 target_link_libraries(phase0 PRIVATE windowsapp dwmapi ole32 oleaut32 d3d11 dxgi "${CMAKE_CURRENT_SOURCE_DIR}/vendor/openvr_api.lib")
 add_custom_command(TARGET phase0 POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/openvr_api.dll" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/LICENSE" "$<TARGET_FILE_DIR:phase0>")
@@ -86,14 +97,6 @@ add_custom_target(qr-transport-assets
 add_dependencies(phase0 qr-transport-assets)
 add_custom_command(TARGET phase0 POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/webview2/LICENSE.txt" "$<TARGET_FILE_DIR:phase0>/WebView2-LICENSE.txt")
-
-add_executable(vr-mirror mirror.cpp)
-target_compile_features(vr-mirror PRIVATE cxx_std_20)
-target_compile_options(vr-mirror PRIVATE /utf-8 /EHsc /W4)
-target_compile_definitions(vr-mirror PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(vr-mirror PRIVATE d3d11 d3dcompiler dxgi "${CMAKE_CURRENT_SOURCE_DIR}/vendor/openvr_api.lib")
-add_custom_command(TARGET vr-mirror POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/openvr_api.dll" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/LICENSE" "$<TARGET_FILE_DIR:vr-mirror>")
 
 add_executable(projection-replay EXCLUDE_FROM_ALL tests/projection-replay.cpp)
 target_link_libraries(projection-replay PRIVATE anchor)
@@ -127,11 +130,44 @@ add_dependencies(media-probe media-probe-assets qr-transport-assets)
 add_custom_command(TARGET media-probe POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/webview2/LICENSE.txt" "$<TARGET_FILE_DIR:media-probe>/WebView2-LICENSE.txt")
 
-add_executable(anchor-scene anchor-scene.cpp)
+# The SteamVR component uses only the public ReShade SDK. No headset
+# driver is installed or selected by the distribution.
+if(VRCOVERLAY_RESHADE_SDK)
+    add_library(scene-feed MODULE steamvr/scene-feed-addon.cpp)
+    set_target_properties(scene-feed PROPERTIES SUFFIX ".addon64" OUTPUT_NAME VRCOverlay)
+    target_compile_features(scene-feed PRIVATE cxx_std_20)
+    target_compile_definitions(scene-feed PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(scene-feed PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(scene-feed SYSTEM PRIVATE "${VRCOVERLAY_RESHADE_SDK}")
+    target_compile_options(scene-feed PRIVATE /utf-8 /EHsc /W4)
+    target_link_libraries(scene-feed PRIVATE ole32)
+    vrc_version(scene-feed VRCOverlay.addon64 "VRCOverlay SteamVR scene input")
+
+    add_executable(steamvr-path installer/runtime.cpp cmake/utf8.manifest)
+    target_compile_features(steamvr-path PRIVATE cxx_std_20)
+    target_include_directories(steamvr-path PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(steamvr-path PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(steamvr-path PRIVATE /utf-8 /EHsc /W4)
+    target_link_libraries(steamvr-path PRIVATE version "${CMAKE_CURRENT_SOURCE_DIR}/vendor/openvr_api.lib")
+    vrc_version(steamvr-path steamvr-path "VRCOverlay SteamVR installation check")
+    add_dependencies(steamvr-path phase0)
+endif()
+
+# Optional virtual headset used only by the isolated optical test.
+if(VRCOVERLAY_TEST_SDK)
+    add_library(driver_sweep MODULE EXCLUDE_FROM_ALL tests/sweep-hmd.cpp)
+    target_compile_features(driver_sweep PRIVATE cxx_std_20)
+    target_compile_definitions(driver_sweep PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(driver_sweep PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(driver_sweep SYSTEM PRIVATE "${VRCOVERLAY_TEST_SDK}")
+    target_compile_options(driver_sweep PRIVATE /utf-8 /EHsc /W4)
+    target_link_libraries(driver_sweep PRIVATE d3d11 dxgi)
+endif()
+
+add_executable(anchor-scene anchor-scene.cpp cmake/utf8.manifest)
 target_compile_options(anchor-scene PRIVATE /utf-8 /EHsc /W4)
 target_link_libraries(anchor-scene PRIVATE anchor d3d11 dxgi d3dcompiler "${CMAKE_CURRENT_SOURCE_DIR}/vendor/openvr_api.lib")
 vrc_version(phase0 vrcoverlay "VRCOverlay")
-vrc_version(vr-mirror vr-mirror "VRCOverlay SteamVR mirror")
 vrc_version(anchor-scene anchor-scene "VRCOverlay test scene")
 vrc_version(anchor-board anchor-board "VRCOverlay QR generator")
 add_custom_command(TARGET anchor-scene POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different

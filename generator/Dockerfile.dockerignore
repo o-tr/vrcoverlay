@@ -11,6 +11,7 @@
 !url-policy.h
 !url-patterns.txt
 !playback-clock.h
+!scene-bounds.h
 !vendor/openvr.h
 !vendor/zxing-cpp-2.3.0-core.tar.gz
 !vendor/LICENSE

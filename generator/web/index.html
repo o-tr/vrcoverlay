@@ -50,7 +50,7 @@
       </form>
       <section class="screen" aria-label="動画のプレビュー">
         <div class="display">
-          <canvas id="diagram" width="1024" height="576" role="img" aria-label="中央に作品URL、四隅に再生位置を表示するQR動画のイメージ"></canvas>
+          <canvas id="diagram" width="256" height="144" role="img" aria-label="中央に作品URLと再生時刻、四隅に固定マーカーを表示するQR動画のイメージ"></canvas>
           <video id="preview" muted controls playsinline preload="metadata" aria-label="生成したQR動画" hidden></video>
         </div>
         <div class="caption">
@@ -58,7 +58,7 @@
           <span id="spec"></span>
         </div>
         <progress id="progress" max="100" value="0" aria-label="作成の進捗" hidden></progress>
-        <small id="clock-note" hidden>中央のQRで時刻を同期します。視聴には v7 対応アプリが必要です。</small>
+        <small>中央のQRで時刻を同期します。視聴には WebM 対応の動画プレイヤーと VRCOverlay 0.5.0 が必要です。</small>
       </section>
     </div>
     <section id="result" hidden aria-labelledby="result-title">

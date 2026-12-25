@@ -12,8 +12,9 @@ namespace anchor {
 // The entire board is 16:9. All world units below are metres, screen-local
 // coordinates use one board width as the unit. +Y up and -Z forward in OpenVR.
 constexpr int W=1920,H=1080;
-// Reference movie grid. The 2 px WebM uses one quarter of each dimension.
-constexpr int frameW=1024,frameH=576;
+// Native WebM frame. The logical board above is independent of the HMD render size.
+constexpr int frameW=256,frameH=144;
+constexpr char qrPrefix[]="V8:";
 struct V2 { double x{},y{}; };
 struct V3 {
     double x{},y{},z{};
@@ -57,41 +58,32 @@ struct Camera {
     V2 slope(V2 pixel) const;
 };
 using Stereo=std::array<Camera,2>;
-// Marker positions on the 1920x1080 board. The QR payload tells them apart.
-// 0: VRC3 text, movies up to v5. The 888x496 ones are within 3 board pixels.
-// 1: 17 digits, v6. Leaves room for player controls at the top and bottom.
-// 2: V7 static corners with the clock in the center, same geometry as v6.
+// Static marker positions on the logical board, clockwise from the upper left.
 struct Layout {
     double left,top,bottom,size; // marker centers; the right side mirrors the left
     constexpr V2 center(int marker) const {
         return {marker==1||marker==2?W-left:left,marker>=2?bottom:top};
     }
 };
-constexpr int markerModule=8,markerMargin=32,markerTop=56,markerBottom=88,markerSide=25*markerModule;
+constexpr int markerModule=2,markerMargin=8,markerTop=14,markerBottom=22,markerSide=25*markerModule;
 constexpr double boardScale=double(W)/frameW;
 static_assert(W*frameH==H*frameW);
-constexpr Layout alignedLayout{
+constexpr Layout layout{
     (markerMargin+markerSide/2)*boardScale,(markerTop+markerSide/2)*boardScale,
     (frameH-markerBottom-markerSide/2)*boardScale,markerSide*boardScale};
-constexpr std::array<Layout,3> layouts{{
-    {288,288,792,432},
-    alignedLayout, // v6
-    alignedLayout  // v7, static corners
-}};
 inline V2 local(double px,double py) {return {(px-W*0.5)/W,(H*0.5-py)/W};}
-inline V2 feature(int marker,int corner,int layout=0) {
-    const auto c=layouts[layout].center(marker);
-    const double size=layouts[layout].size;
+inline V2 feature(int marker,int corner) {
+    const auto c=layout.center(marker);
+    const double size=layout.size;
     return local(c.x+(corner==1||corner==2?1:-1)*size/2,
                  c.y+(corner>=2?1:-1)*size/2);
 }
 
 struct Tag {
-    int corner{},second{};
+    int corner{},second{-1};
     std::array<V2,4> pixels{};
     std::string url; // empty if the center is temporarily hidden
     std::string checksum;
-    int layout{};
 };
 using Tags=std::vector<Tag>;
 using Observations=std::array<Tags,2>;
@@ -105,46 +97,67 @@ struct Estimate {
 
 bool validDirect(const std::string& url);
 std::string boardChecksum(const std::string& url);
-// Clock text of one v6 marker: 17 digits, short enough
-// for 30% error correction in a 25 module QR.
-constexpr uint64_t markerMagic=41;
-std::string markerText(int corner,int second,const std::string& url);
-enum class MovieLayout { cornerClocks, centerClock };
 class DirectMovie {
     std::vector<uint8_t> background;
-    std::string clockPage;
-    // Changed 2x2 module offsets for each decimal place of the compact v7 clock.
-    std::vector<std::array<std::vector<int>,10>> clockChanges;
-    uint32_t checksum;
-    int scale;
+    // Changed 2x2 module offsets for each decimal place in the center QR.
+    std::array<std::array<std::vector<int>,10>,5> clockChanges;
 public:
-    // Compact mode emits one sample per uniform 4x4 tile for the encoder.
-    explicit DirectMovie(const std::string& url,bool compact=false,MovieLayout layout=MovieLayout::cornerClocks);
+    explicit DirectMovie(const std::string& url);
     void render(std::vector<uint8_t>& pixels,int second) const;
 };
-enum class WebMSize { full, twoPixel };
-void writeWebM(const std::string& url,int seconds,MovieLayout layout,WebMSize size);
+void writeWebM(const std::string& url,int seconds);
 void directFrame(std::vector<uint8_t>& pixels,const std::string& url,int second);
-Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl={});
+// A center alone can update an already known page's clock. It never
+// counts as a marker and cannot open a page or change the screen pose.
+Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl={},
+            int* centerOnly=nullptr);
 // Stretch the local contrast, for a board dimmed by a player's own overlay.
 std::vector<uint8_t> boostContrast(const uint8_t* lum,int width,int height,int stride);
 struct Region { int x{},y{},width{},height{}; };
-// Decode, and try again with more contrast unless all four clocks were read.
+// Decode, and try again with more contrast unless all five codes were read.
 // A region is searched first; the whole image follows if it has under two.
 Tags decodeDimmed(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl={},
-                  std::optional<Region> region={});
+                  std::optional<Region> region={},int* centerOnly=nullptr);
+// Short searches around the four known static symbols. Only valid
+// matching corner codes are returned, never a new URL or a clock reading.
+Tags readCorners(const uint8_t* lum,int stride,const Camera& view,const Transform& head,
+                 const Pose& world,const std::string& lockedUrl);
 std::optional<Estimate> solve(const Stereo& cameras,const Observations& observations,
                               double fallbackWidth=0);
-// Infer the desktop view's focal lengths and crop from the last unobstructed
-// stereo observation. The desktop may have a different aspect or field of view.
-struct Calibration {
+// Keep rays in the standing space of each capture. Samples from different
+// moments need neither the same head transform nor the same visible corners.
+struct CornerSample {
     Camera camera;
-    double rms{};
+    Tag tag;
+    uint64_t time;
 };
-std::optional<Calibration> calibrate(const Stereo& eyes,const Estimate& fit,
-                                     const Tags& desktop,int width,int height);
-// Where the board should appear in the calibrated desktop image.
-std::optional<Region> boardRegion(const Camera& desktop,const Transform& head,const Pose& world);
+struct ClockSample {
+    int second;
+    uint64_t time;
+};
+class CornerHistory {
+    std::vector<CornerSample> samples;
+    std::optional<Pose> stereoSeed;
+    std::optional<ClockSample> lastClock;
+    std::string page;
+    uint64_t last{},seedTime{};
+public:
+    std::optional<ClockSample> clockSample() const {return lastClock;}
+    // A single corner may constrain translation only after the size and
+    // orientation have been established by a wider observation.
+    std::optional<Estimate> observe(const Stereo& eyes,const Transform& head,const Observations& obs,
+                                    uint64_t time,const Pose* prior=nullptr,double fallbackWidth=0);
+};
+// Disappearance requires repeated misses in the scene while
+// a good portion of the last known board should be easy to read.
+class BoardVisibility {
+    uint64_t firstMiss{},lastMiss{};
+    int misses{};
+public:
+    bool lost(const Stereo& eyes,const Transform& head,const Pose& world,uint64_t time,
+              bool sawMarker);
+};
+std::optional<Region> boardRegion(const Camera& view,const Transform& head,const Pose& world);
 std::vector<uint32_t> board(int second,const std::string& url); // BGRA, top down
 void writeBitmap(const std::wstring& path,int width,int height,const uint32_t* bgra);
 

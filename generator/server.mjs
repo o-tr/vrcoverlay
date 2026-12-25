@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkTools, loadPatterns } from './encode.mjs';
+import { loadPatterns } from './encode.mjs';
 import { createJobs, RequestError } from './jobs.mjs';
 import { storage } from './storage.mjs';
 import { movieFormat } from './movie-format.mjs';
@@ -57,7 +57,8 @@ export function app(config, store, render) {
   });
   api.get('/api/healthz', c => c.json({ ok: true }));
   api.get('/api/config', c => c.json({
-    patterns: config.patterns, maxSeconds: config.maxSeconds, centerClock: movieFormat.centerClock, webm: movieFormat.webm,
+    patterns: config.patterns, maxSeconds: config.maxSeconds,
+    version: movieFormat.cacheNamespace, contentType: movieFormat.contentType,
     width: movieFormat.width, height: movieFormat.height,
   }));
 
@@ -108,7 +109,6 @@ export function app(config, store, render) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  checkTools();
   const config = settings();
   const { server, stop } = app(config, storage());
   server.listen(config.port, config.host, () => {

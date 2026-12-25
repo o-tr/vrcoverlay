@@ -27,6 +27,9 @@ try {
       throw Error('Missing playback policy');
     const health = await fetch(base + '/api/healthz');
     if (!health.ok || !(await health.json()).ok) throw Error('API proxy failed');
+    const config = await (await fetch(base + '/api/config')).json();
+    if (config.version !== 'v8' || config.contentType !== 'video/webm' || config.width !== 256 || config.height !== 144)
+      throw Error('Unexpected QR movie format');
   };
   for (let attempt = 0; ; attempt++) {
     try {
@@ -37,7 +40,7 @@ try {
       await delay(1000);
     }
   }
-  console.log('Verified frontend, media policy and API through nginx');
+  console.log('Verified frontend, media policy and 256x144 WebM API through nginx');
 } catch (error) {
   for (const id of containers) console.error(docker('logs', '--tail', '20', id));
   throw error;

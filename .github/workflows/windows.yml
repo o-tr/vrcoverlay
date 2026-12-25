@@ -45,7 +45,7 @@ jobs:
           MANUAL_DRAFT: ${{ inputs.draft }}
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
-          ./tests/ci.ps1 -Tag $tag
+          ./installer/build.ps1 -Build build/ci -Tag $tag
           $version = (Get-Content build/ci/version.txt -Raw).Trim()
           "version=$version" >> $env:GITHUB_OUTPUT
 
@@ -64,6 +64,7 @@ jobs:
             $draft = $true
           }
           "draft=$(([bool]$draft).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Get-Content "build/ci/dist/VRCOverlay-v$version-windows-x64-setup.exe.sha256" >> $env:GITHUB_STEP_SUMMARY
           Get-Content "build/ci/dist/VRCOverlay-v$version-windows-x64.zip.sha256" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Store tested files
@@ -73,6 +74,8 @@ jobs:
           path: |
             build/ci/dist/VRCOverlay-v${{ steps.package.outputs.version }}-windows-x64.zip
             build/ci/dist/VRCOverlay-v${{ steps.package.outputs.version }}-windows-x64.zip.sha256
+            build/ci/dist/VRCOverlay-v${{ steps.package.outputs.version }}-windows-x64-setup.exe
+            build/ci/dist/VRCOverlay-v${{ steps.package.outputs.version }}-windows-x64-setup.exe.sha256
             build/ci/dist/release-notes.md
           if-no-files-found: error
           compression-level: 0
@@ -196,9 +199,13 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$VERSION"
           zip="VRCOverlay-$tag-windows-x64.zip"
-          digest=$(sha256sum "$zip" | cut -d ' ' -f 1)
-          [[ "$(tr -d '\r' < "$zip.sha256")" == "$digest  $zip" ]]
-          checksum_digest=$(sha256sum "$zip.sha256" | cut -d ' ' -f 1)
+          setup="VRCOverlay-$tag-windows-x64-setup.exe"
+          for file in "$setup" "$zip"; do
+            test -s "$file"
+            digest=$(sha256sum "$file" | cut -d ' ' -f 1)
+            [[ "$(tr -d '\r' < "$file.sha256")" == "$digest  $file" ]]
+          done
+          assets=("$setup" "$setup.sha256" "$zip" "$zip.sha256")
           test -s release-notes.md
           repo="repos/$GITHUB_REPOSITORY"
           get_release() {
@@ -220,15 +227,18 @@ jobs:
           fi
           if [[ -n "$result" ]]; then
             echo "::notice::Release $tag already exists. No assets or notes were changed."
-            jq -e '(.draft == false) or ((.assets | length) == 2 and
+            jq -e '(.draft == false) or ((.assets | length) == 4 and
               all(.assets[]; .state == "uploaded"))' <<< "$result" >/dev/null
           else
-            gh release create "$tag" "$zip" "$zip.sha256" --repo "$GITHUB_REPOSITORY" \
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
               --draft "${args[@]}" --title "VRCOverlay $tag" --notes-file release-notes.md
             result=$(get_release)
-            jq -e --arg zip "$zip" --arg sha "sha256:$digest" --arg check "sha256:$checksum_digest" '
-              .draft and (.assets|length == 2) and all(.assets[]; .state == "uploaded") and
-              any(.assets[]; .name == $zip and .digest == $sha) and
-              any(.assets[]; .name == ($zip + ".sha256") and .digest == $check)' <<< "$result" >/dev/null
+            jq -e '.draft and (.assets|length == 4)' <<< "$result" >/dev/null
+            for file in "${assets[@]}"; do
+              digest=$(sha256sum "$file" | cut -d ' ' -f 1)
+              jq -e --arg file "$file" --arg digest "sha256:$digest" '
+                any(.assets[]; .name == $file and .state == "uploaded" and .digest == $digest)
+              ' <<< "$result" >/dev/null
+            done
           fi
           jq -r '.html_url' <<< "$result" >> "$GITHUB_STEP_SUMMARY"

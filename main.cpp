@@ -91,76 +91,6 @@ void fitPreview(HWND wnd,SizeInt32 s) {
     SetWindowPos(wnd,nullptr,0,0,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER);
 }
 
-// Use the public scene PID only to locate the app's own desktop view.
-// This is a different source from the compositor's per-eye mirrors.
-struct SceneView {
-    vr::IVRSystem* runtime{};
-    DWORD pid{};
-    HWND target{};
-    long long area{};
-    HWND findWindow(DWORD process) {
-        pid=process;
-        target=nullptr;
-        area=0;
-        EnumWindows([](HWND h,LPARAM data)->BOOL {
-            auto& view=*reinterpret_cast<SceneView*>(data);
-            DWORD owner=0;
-            GetWindowThreadProcessId(h,&owner);
-            if(owner!=view.pid || !IsWindowVisible(h) || IsIconic(h) || GetWindow(h,GW_OWNER)) return TRUE;
-            RECT r{};
-            GetClientRect(h,&r);
-            auto size=1LL*r.right*r.bottom;
-            if(size>view.area) {view.area=size;view.target=h;}
-            return TRUE;
-        },LPARAM(this));
-        return target;
-    }
-    HWND find() {
-        vr::EVRInitError err{};
-        runtime=vr::VR_Init(&err,vr::VRApplication_Background);
-        if(!runtime) throw std::runtime_error(vr::VR_GetVRInitErrorAsEnglishDescription(err));
-        if(!vr::VRCompositor()) throw std::runtime_error("SteamVR compositor unavailable");
-        pid=vr::VRCompositor()->GetCurrentSceneFocusProcess();
-        if(!pid) throw std::runtime_error("Start a VR application before --scene-view");
-        findWindow(pid);
-        if(!target) throw std::runtime_error("No visible scene window. Restore the desktop view.");
-        std::wcout<<L"Scene desktop PID="<<pid<<std::endl;
-        return target;
-    }
-    ~SceneView(){if(runtime) vr::VR_Shutdown();}
-};
-
-struct DesktopCheck {
-    int samples{},tags{},primary{};
-    void check(ID3D11Device* dev,ID3D11DeviceContext* ctx,ID3D11Texture2D* target) {
-        D3D11_TEXTURE2D_DESC d{};
-        target->GetDesc(&d);
-        d.Usage=D3D11_USAGE_STAGING;
-        d.BindFlags=d.MiscFlags=0;
-        d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-        Texture staging;
-        check_hresult(dev->CreateTexture2D(&d,nullptr,staging.put()));
-        ctx->CopyResource(staging.get(),target);
-        std::vector<uint8_t> lum(size_t(d.Width)*d.Height);
-        D3D11_MAPPED_SUBRESOURCE m{};
-        check_hresult(ctx->Map(staging.get(),0,D3D11_MAP_READ,0,&m));
-        unsigned vivid=0;
-        for(UINT y=0;y<d.Height;++y) {
-            auto row=static_cast<const BYTE*>(m.pData)+y*m.RowPitch;
-            for(UINT x=0;x<d.Width;++x) {
-                auto p=row+x*4;
-                lum[y*d.Width+x]=uint8_t((p[0]+p[1]*2+p[2])/4);
-                if(std::max({p[0],p[1],p[2]})>180 && std::min({p[0],p[1],p[2]})<40) ++vivid;
-            }
-        }
-        ctx->Unmap(staging.get(),0);
-        auto found=anchor::decode(lum.data(),d.Width,d.Height,d.Width);
-        tags=std::max(tags,int(found.size()));
-        if(vivid>d.Width*d.Height/30) ++primary;
-        ++samples;
-    }
-};
-
 // A central patch can stay completely static while a scene is moving.
 // Sample a coarse grid across the displayed frame in diagnostic mode.
 struct Probe {
@@ -241,83 +171,6 @@ struct Player : WindowCapture {
     ~Player(){close();}
 };
 
-// The clean desktop image never becomes the player's texture. It is only
-// sampled on demand, after seeing a QR in the active OpenVR scene.
-struct CleanView {
-    using SceneFrame=anchor::AnchorTracker::SceneFrame;
-    WindowCapture capture;
-    Crop crop;
-    Texture copy;
-    int columns=1;
-    DWORD pid{};
-    ULONGLONG retry{};
-    void reset() {
-        capture.close();
-        copy=nullptr;
-        crop=Crop{};
-        retry=0;
-    }
-    SceneFrame read(DWORD current,ID3D11Device* dev,ID3D11DeviceContext* ctx,
-                    const IDirect3DDevice& device) try {
-        if(current!=pid) {reset();pid=current;}
-        if(!current || GetTickCount64()<retry) return {};
-        DWORD owner=0;
-        if(capture.source) GetWindowThreadProcessId(capture.source,&owner);
-        if(owner!=current || !IsWindowVisible(capture.source) || IsIconic(capture.source)) {
-            reset();
-            SceneView view;
-            auto hwnd=view.findWindow(current);
-            if(!hwnd) {retry=GetTickCount64()+700;return {};}
-            capture.capture(hwnd,device);
-        }
-        auto frame=capture.pool.TryGetNextFrame();
-        if(!frame) return {};
-        if(auto latest=capture.pool.TryGetNextFrame()) frame=std::move(latest);
-        // WGC stamps each frame in 100 ns units on the performance-counter
-        // timeline. Subtract the time queued before our next QR read.
-        LARGE_INTEGER counter{},frequency{};
-        QueryPerformanceFrequency(&frequency);
-        QueryPerformanceCounter(&counter);
-        const auto captured=frame.SystemRelativeTime().count();
-        const double age=1000.*counter.QuadPart/frequency.QuadPart-captured/10000.;
-        const auto ageMs=captured>0 && age>0 ? ULONGLONG(std::llround(age)) : 0;
-        auto s=frame.ContentSize();
-        if(s.Width<=0 || s.Height<=0) return {};
-        if(s.Width!=capture.size.Width || s.Height!=capture.size.Height) {
-            frame.Close();
-            capture.size=s;
-            capture.pool.Recreate(device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,s);
-            return {};
-        }
-        auto r=crop.bounds(capture.source,s);
-        r.right=r.left+(r.right-r.left)/columns;
-        if(IsRectEmpty(&r)) return {};
-        Texture src;
-        auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-        check_hresult(access->GetInterface(IID_PPV_ARGS(src.put())));
-        auto width=UINT(r.right-r.left),height=UINT(r.bottom-r.top);
-        D3D11_TEXTURE2D_DESC d{};
-        if(copy) copy->GetDesc(&d);
-        if(!copy || d.Width!=width || d.Height!=height) {
-            copy=nullptr;
-            d.Width=width;d.Height=height;
-            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
-            d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-            check_hresult(dev->CreateTexture2D(&d,nullptr,copy.put()));
-            std::wcout<<L"Scene view "<<width<<L"x"<<height<<L" of "<<s.Width<<L"x"<<s.Height<<std::endl;
-        }
-        D3D11_BOX box{UINT(r.left),UINT(r.top),0,UINT(r.right),UINT(r.bottom),1};
-        ctx->CopySubresourceRegion(copy.get(),0,0,0,0,src.get(),0,&box);
-        return {copy.get(),ageMs};
-    } catch(const hresult_error&) {
-        reset();
-        retry=GetTickCount64()+1000;
-        std::wcout<<L"Scene desktop capture unavailable"<<std::endl;
-        return {};
-    }
-};
-
 // Sleep until the next poll, but handle window messages immediately.
 void waitInput(DWORD ms) {
     MsgWaitForMultipleObjectsEx(0,nullptr,ms,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
@@ -363,15 +216,14 @@ int wmain(int argc,wchar_t** argv) try {
     GetModuleFileNameW(nullptr,path,MAX_PATH);
     const auto appDir=fs::path(path).parent_path();
     fs::path patterns=appDir/L"url-patterns.txt";
-    bool seekOnly=false,probe=false,sceneView=false,fixed=false,noPreview=false,exitWithScene=false;
-    int contentSeconds=0,columns=1;
+    bool seekOnly=false,probe=false,fixed=false,noPreview=false,exitWithScene=false;
+    int contentSeconds=0;
     ULONGLONG playerTimeout=300;
     double boardWidth=0;
     Crop crop;
     for(int i=1;i<argc;++i) {
         std::wstring arg=argv[i];
         if(arg==L"--probe") probe=true;
-        else if(arg==L"--scene-view") sceneView=true;
         else if(arg==L"--qr-patterns" && i+1<argc) patterns=argv[++i];
         else if(arg==L"--seek-only") seekOnly=true;
         else if(arg==L"--content-seconds" && i+1<argc) {
@@ -386,27 +238,23 @@ int wmain(int argc,wchar_t** argv) try {
             playerTimeout=std::stoul(value); // 0 keeps the player open
         }
         else if(arg==L"--fixed-anchor") fixed=true;
-        else if(arg==L"--scene-columns" && i+1<argc) columns=std::stoi(argv[++i]);
         else if(arg==L"--no-preview") noPreview=true;
         else if(arg==L"--exit-with-scene") exitWithScene=true;
         else if(arg==L"--anchor-width" && i+1<argc) boardWidth=std::stod(argv[++i]);
         else return 2;
     }
-    if(!(boardWidth>=0 && boardWidth<300) || columns<1 || columns>3 || (sceneView && !probe)) return 2;
-    const bool anchored=!sceneView;
+    if(!(boardWidth>=0 && boardWidth<300)) return 2;
     const auto policy=anchor::UrlPolicy::load(patterns);
-    init_apartment(sceneView ? apartment_type::multi_threaded : apartment_type::single_threaded);
-    SceneView desktop;
+    init_apartment(apartment_type::single_threaded);
     if(!GraphicsCaptureSession::IsSupported()) return 3;
     SizeInt32 size{960,540};
-    auto caption=sceneView ? L"VRCOverlay | Scene desktop" :
-        L"VRCOverlay  |  F2  操作画面";
+    auto caption=L"VRCOverlay  |  F2  操作画面";
     Preview preview;
-    preview.create(caption,anchored && !noPreview && !probe ? &policy : nullptr);
+    preview.create(caption,!noPreview && !probe ? &policy : nullptr);
     HWND wnd=preview.wnd;
-    if(anchored) preview.waitText(L"QR アンカーを探しています");
+    preview.waitText(L"SteamVR への接続を待っています");
     Overlay overlay;
-    if(anchored) overlay.start();
+    overlay.start();
     fitPreview(wnd,size);
     if(!probe && !noPreview) {
         ShowWindow(wnd,SW_SHOWNOACTIVATE);
@@ -432,23 +280,10 @@ int wmain(int argc,wchar_t** argv) try {
     std::unique_ptr<WebPlayer> login;
     std::string playingUrl;
     ULONGLONG openedAt=0;
-    std::unique_ptr<anchor::AnchorTracker> tracker;
-    if(anchored) tracker=std::make_unique<anchor::AnchorTracker>(dev.get(),overlay.handle,boardWidth);
-    else {
-        player=std::make_unique<Player>();
-        player->capture(desktop.find(),device);
-        size=player->size;
-    }
-    CleanView clean;
-    clean.columns=columns;
-    anchor::AnchorTracker::SceneReader scene;
-    if(anchored && !fixed) scene=[&](unsigned pid){
-        return clean.read(pid,dev.get(),ctx.get(),device);
-    };
+    anchor::AnchorTracker tracker(dev.get(),overlay.handle,boardWidth,fixed);
     unsigned scenePid=0;
     SizeInt32 output{960,540};
     Probe stats;
-    DesktopCheck desktopStats;
     auto start=GetTickCount64(), next=start;
     unsigned frames=0;
     ULONGLONG nextTitle=0,lastReady=start,nextHidden=0;
@@ -463,7 +298,7 @@ int wmain(int argc,wchar_t** argv) try {
     };
     while(IsWindow(wnd) && (!player || IsWindow(player->source))) {
         {
-            auto system=sceneView?desktop.runtime:overlay.system;
+            auto system=overlay.system;
             vr::VREvent_t event{};
             while(system->PollNextEvent(&event,sizeof event)) {
                 if(event.eventType==vr::VREvent_Quit) {
@@ -473,7 +308,6 @@ int wmain(int argc,wchar_t** argv) try {
                 }
             }
             if(quit) break;
-            if(sceneView && vr::VRCompositor()->GetCurrentSceneFocusProcess()!=desktop.pid) break;
         }
         MSG msg{};
         while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
@@ -484,9 +318,8 @@ int wmain(int argc,wchar_t** argv) try {
                 SetForegroundWindow(wnd);
                 continue;
             }
-            if(tracker && (msg.hwnd==wnd || IsChild(wnd,msg.hwnd)) && msg.message==WM_KEYDOWN && msg.wParam==VK_F5) {
-                tracker->reset();
-                clean.reset();
+            if((msg.hwnd==wnd || IsChild(wnd,msg.hwnd)) && msg.message==WM_KEYDOWN && msg.wParam==VK_F5) {
+                tracker.reset();
             }
             if(player && player->web.window && msg.hwnd==player->source && msg.message==WebPlayer::toggleMessage) {
                 player->web.toggle(wnd);
@@ -514,16 +347,15 @@ int wmain(int argc,wchar_t** argv) try {
         }
         auto now=GetTickCount64();
         bool ready=true;
-        if(tracker) {
+        {
             auto pid=vr::VRCompositor()->GetCurrentSceneFocusProcess();
             if(scenePid!=pid) {
                 if(scenePid && (exitWithScene || (probe && player))) break;
                 if(player) closePlayer();
-                clean.reset();
                 scenePid=pid;
             }
-            ready=tracker->tick(ctx.get(),overlay.shown,scene);
-            const auto& url=tracker->url();
+            ready=tracker.tick(ctx.get(),overlay.shown);
+            const auto& url=tracker.url();
             if(ready && player && playingUrl!=url) closePlayer();
             // A finished movie or a viewer who left would otherwise keep a
             // browser decoding video for the rest of the session. Never
@@ -533,10 +365,8 @@ int wmain(int argc,wchar_t** argv) try {
                 std::wcout<<L"Closing idle player"<<std::endl;
                 closePlayer();
             }
-            // The desktop view is only needed once a board has been seen.
-            if(tracker->idle() && clean.capture.source) clean.reset();
             if(!player) {
-                if(!ready) preview.waitText(L"QR アンカーを探しています");
+                if(!ready) preview.waitText(tracker.waiting());
                 else if(!policy.allows(url)) preview.waitText(L"許可リストに一致しない再生URLです（url-patterns.txt）");
                 else if(login) preview.waitText(L"QR を検出しました。ログイン画面を閉じると再生を開始します");
                 else {
@@ -559,16 +389,16 @@ int wmain(int argc,wchar_t** argv) try {
                 }
             }
             if(!ready || !player) overlay.visible(false);
-            if(player) player->web.sync(ready?tracker->playback():anchor::PlaybackTarget{});
+            if(player) player->web.sync(ready?tracker.playback():anchor::PlaybackTarget{});
             if(now>=nextTitle) {
                 std::wstring sync=player && player->web.direct ? player->web.syncStatus():L"";
-                SetWindowTextW(wnd,(tracker->status()+sync+L"   |   F5 再検出   |   "+caption).c_str());
+                SetWindowTextW(wnd,(tracker.status()+sync+L"   |   F5 再検出   |   "+caption).c_str());
                 nextTitle=now+250;
             }
         }
-        if(probe && (sceneView ? now-start>=6000 : (player ? now-openedAt>=14500 : now-start>=12000))) break;
+        if(probe && (player ? now-openedAt>=14500 : now-start>=12000)) break;
         if(!player) {
-            waitInput(!scenePid ? 250 : tracker->idle() ? 100 : 16);
+            waitInput(!scenePid ? 250 : tracker.idle() ? 100 : 16);
             continue;
         }
         const bool showPreview=preview.visible();
@@ -581,11 +411,11 @@ int wmain(int argc,wchar_t** argv) try {
         }
         previewShown=showPreview;
         // Leaving frames in the pool also stops the capture behind it.
-        if(anchored && !ready && !probe && now<nextHidden) { waitInput(30);continue; }
+        if(!ready && !probe && tracker.url().empty() && now<nextHidden) {waitInput(30);continue;}
         auto frame=player->pool.TryGetNextFrame();
         if(!frame) {
             // A paused or static player may have no new capture on reacquisition.
-            if(anchored && ready && !overlay.shown && overlay.texture) overlay.present(ctx.get());
+            if(ready && !overlay.shown && overlay.texture) overlay.present(ctx.get());
             // The pool holds two frames, so this cannot lose 60 fps video.
             waitInput(10);
             continue;
@@ -600,7 +430,6 @@ int wmain(int argc,wchar_t** argv) try {
             continue;
         }
         RECT r=crop.bounds(player->source,s);
-        if(sceneView) r.right=r.left+(r.right-r.left)/columns;
         if(IsRectEmpty(&r)) continue;
         SizeInt32 out{r.right-r.left,r.bottom-r.top};
         if(output.Width!=out.Width || output.Height!=out.Height) {
@@ -619,31 +448,23 @@ int wmain(int argc,wchar_t** argv) try {
             check_hresult(swap->GetBuffer(0,IID_PPV_ARGS(back.put())));
             ctx->CopySubresourceRegion(back.get(),0,0,0,0,src.get(),0,&box);
         }
-        if(anchored) {
-            // Keep the latest frame while hidden. Set the texture before
-            // showing the overlay so the last pre-loss frame cannot flash.
-            overlay.update(dev.get(),ctx.get(),src.get(),box);
-            if(ready) overlay.present(ctx.get());
-        }
+        // Keep the latest frame while hidden. Set the texture before
+        // showing the overlay so the last pre-loss frame cannot flash.
+        overlay.update(dev.get(),ctx.get(),src.get(),box);
+        if(ready) overlay.present(ctx.get());
         if(probe && now>=next) {
             stats.measure(dev.get(),ctx.get(),back.get(),out.Width,out.Height);
-            if(sceneView) desktopStats.check(dev.get(),ctx.get(),back.get());
             next=now+300;
         }
         if(draw) check_hresult(swap->Present(1,0));
         ++frames;
     }
-    if(probe && tracker && (!tracker->hasLocked() || !player)) {
+    if(probe && (!tracker.hasLocked() || !player)) {
         std::wcerr<<L"Anchor not acquired\n";
         return 7;
     }
     std::wcout << L"size=" << size.Width << L"x" << size.Height << L" output=" << output.Width << L"x" << output.Height << L" frames=" << frames
         << L" samples=" << stats.samples << L" lit=" << stats.lit << L" changed=" << stats.changed << std::endl;
-    if(probe && sceneView) {
-        std::wcout<<L"Desktop samples="<<desktopStats.samples
-            <<L" tags="<<desktopStats.tags<<L" vivid="<<desktopStats.primary<<std::endl;
-        return desktopStats.samples?0:4;
-    }
     return probe && stats.changed<2 ? 4 : 0;
 } catch(hresult_error const& e) {
     std::wcerr << std::hex << unsigned(e.code().value) << L" " << e.message().c_str() << std::endl;

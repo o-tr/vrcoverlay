@@ -27,7 +27,16 @@ public:
         if(value<0 || (second>=0 && time<=observed)) return;
         const auto gap=time-observed;
         const int step=value-second;
-        if(second>=0 && step==0 && gap<=2000) {
+        // A single glimpse after an occlusion can still agree with a
+        // running clock. Preserve its subsecond phase in that case.
+        const auto predictedEdge=edgeMs+step*1000.;
+        if(motion==Motion::running && gap>2000 && gap<=20000 && step>0 &&
+           time>=predictedEdge && time<predictedEdge+1000) {
+            edgeMs=predictedEdge;
+            repeats=0;
+            firstSeen=time;
+            discontinuity=false;
+        } else if(second>=0 && step==0 && gap<=2000) {
             ++repeats;
             // A missing frame or minimized window is not a pause signal.
             if(repeats>=2 && time-firstSeen>=1600) motion=Motion::paused;
@@ -58,14 +67,22 @@ public:
         observed=time;
     }
 
-    PlaybackTarget target(uint64_t now) const {
+    PlaybackTarget target(uint64_t now,bool continuous=false) const {
         if(second<0 || now<observed || now-observed>20000) return {};
         const auto ageMs=now-observed;
+        // An isolated sample cannot justify repeatedly seeking back to
+        // the same whole second while the movie is covering the clock.
+        if(motion==Motion::sample && ageMs>3000) return {};
         if(discontinuity && motion==Motion::sample) {
             // A delayed first frame can arrive after most of a second has
             // passed. Wait for a transition or evidence of dwell, allowing
             // a lone marker a full tick before falling back to a still.
             const auto elapsed=now-firstSeen,dwell=observed-firstSeen;
+            // Prefer the next transition. After several matching samples
+            // span 700 ms, the remaining uncertainty for moving playback
+            // is at most 300 ms. Its midpoint can start a large seek now.
+            const bool bounded=repeats>=4 && dwell>=700 && dwell<1000;
+            if(continuous && !bounded && elapsed<1100 && ageMs<=300) return {};
             if(elapsed<600 || (dwell<300 && elapsed<1000)) return {};
             if(dwell>0 && dwell<1000 && ageMs<=650)
                 return {second+.5+dwell*.0005+ageMs*.001,Motion::sample,ageMs};

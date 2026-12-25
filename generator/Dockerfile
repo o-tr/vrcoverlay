@@ -1,6 +1,4 @@
 FROM node:24-bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV HOST=0.0.0.0 PORT=3000 DATA_DIR=/data ANCHOR_BOARD=/app/anchor-board
 RUN mkdir -p /data && chown node:node /data
@@ -12,7 +10,7 @@ WORKDIR /src
 COPY CMakeLists.txt anchor.cpp anchor.h board.cpp board-main.cpp direct-frame.cpp qr-webm.cpp vp8-prob.inc url-policy.cpp url-policy.h url-patterns.txt ./
 COPY vendor/openvr.h vendor/zxing-cpp-2.3.0-core.tar.gz vendor/
 COPY tests/anchor-tests.cpp tests/url-policy-tests.cpp tests/
-COPY playback-clock.h ./
+COPY playback-clock.h scene-bounds.h ./
 RUN cmake -S . -B /out -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /out --parallel 4 \
     && ctest --test-dir /out --output-on-failure
@@ -43,12 +41,14 @@ ENV API_UPSTREAM=127.0.0.1:3000
 COPY generator/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=web-build /app/dist/ /usr/share/nginx/html/
 
-FROM app AS test
+FROM runtime AS test
+# Only the tests use an independent decoder to verify the native VP8 output.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+USER node
+COPY --from=app /app/ ./
 COPY --from=native /out/anchor-tests ./
 COPY generator/test/ generator/test/
 RUN --network=none node --test generator/test/*.test.mjs
-RUN --network=none QR_MOVIE_FORMAT=v7 node --test generator/test/*.test.mjs
-RUN --network=none QR_MOVIE_FORMAT=v7-webm node --test generator/test/*.test.mjs
-RUN --network=none QR_MOVIE_FORMAT=v7-webm-2px node --test generator/test/*.test.mjs
 
 FROM app AS production

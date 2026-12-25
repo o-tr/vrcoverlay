@@ -143,7 +143,7 @@
       }
       if(seekOnly || !moving || v.paused || v.readyState<3) restore(s);
       // Pause only after several fresh identical QRs. Never auto-resume a
-      // manually paused video or infer a pause from loss of the desktop.
+      // manually paused video or infer a pause from loss of the QR clock.
       if(motion==="paused" && !v.paused) {
         if(!handlers.has("pause") || !handlers.has("play")) return result("unavailable");
         if(!s.pausedByUs) s.pausedByUs=this.invoke("pause")==="called";

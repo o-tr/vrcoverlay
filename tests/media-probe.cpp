@@ -404,7 +404,7 @@ int loginTrial(const fs::path& base,bool separateDocument) {
         const auto deadline=GetTickCount64()+6000;
         do {
             pump(30);
-            web.updateLogin(nullptr);
+            web.updateInteraction(nullptr);
             if(ready()) return true;
         } while(GetTickCount64()<deadline);
         return false;
@@ -412,7 +412,7 @@ int loginTrial(const fs::path& base,bool separateDocument) {
     auto loaded=[&] {
         return evaluate(web,L"location.pathname==='/index.html' && document.readyState==='complete' && !!window.__vrcPlayback")==L"true";
     };
-    if(!until(loaded) || !web.hidden || web.signingIn()) return 31;
+    if(!until(loaded) || !web.hidden || web.needsInteraction()) return 31;
     // The fixture is only a minute long. Its registered action must still
     // receive a far-away request without clipping to the local duration.
     if(evaluate(web,LR"JS((()=>{
@@ -421,7 +421,7 @@ int loginTrial(const fs::path& base,bool separateDocument) {
         return window.received===7592.078;
     })())JS")!=L"true") return 32;
     evaluate(web,L"history.pushState({},'', '/login')");
-    if(!until([&]{return web.signingIn() && !web.hidden;})) return 33;
+    if(!until([&]{return web.needsInteraction() && !web.hidden;})) return 33;
     web.sync({100});
     if(web.feedback) return 34;
     if(separateDocument) {
@@ -432,19 +432,60 @@ int loginTrial(const fs::path& base,bool separateDocument) {
            L"location.pathname==='/showcase.html' && document.readyState==='complete' && !window.__vrcPlayback")==L"true";}))
             return 38;
         evaluate(web,L"history.replaceState({},'', '/index.html')");
-        if(!until([&]{return !web.signingIn() && web.hidden && loaded();})) return 39;
+        if(!until([&]{return !web.needsInteraction() && web.hidden && loaded();})) return 39;
         std::wcout<<L"Verified media observer restored after a separate challenge document"<<std::endl;
         return 0;
     }
     evaluate(web,L"history.replaceState({},'', '/browse')");
-    if(!until([&]{return !web.signingIn() && web.hidden && loaded();})) return 35;
+    if(!until([&]{return !web.needsInteraction() && web.hidden && loaded();})) return 35;
     web.toggle(nullptr);
     evaluate(web,L"history.pushState({},'', '/login')");
-    if(!until([&]{return web.signingIn();})) return 36;
+    if(!until([&]{return web.needsInteraction();})) return 36;
     evaluate(web,L"history.replaceState({},'', '/index.html?from=login')");
-    if(!until([&]{return !web.signingIn();}) || web.hidden ||
+    if(!until([&]{return !web.needsInteraction();}) || web.hidden ||
        evaluate(web,L"location.search==='?from=login'")!=L"true") return 37;
     std::wcout<<L"Verified distant seek, automatic login controls, original QR return and manual F2"<<std::endl;
+    return 0;
+}
+
+// An in-page dialog does not cause a WebView navigation event. Reproduce
+// the first-play sequence on the offline page without a real survey.
+int surveyTrial(const fs::path& base) {
+    WebPlayer web;
+    localTest::prepare(web,base);
+    ShowWindow(web.window,SW_HIDE);
+    web.watchNavigation(std::make_shared<PlaybackNavigation>(localTest::page));
+    web.installPlayback(WebPlayer::pageCondition(localTest::page),PlaybackSite::abema);
+    check_hresult(web.view->Navigate(localTest::page));
+    const auto deadline=GetTickCount64()+6000;
+    while(!web.navigation->atPlayer() && GetTickCount64()<deadline) pump(40);
+    if(!web.navigation->atPlayer() || !web.startup) return 51;
+    if(evaluate(web,LR"JS((()=>{
+        navigator.mediaSession.setActionHandler('play',null);
+        document.body.innerHTML=
+          '<div class="com-video-EpisodeTitleBlock"><div class="com-shared-viewing_type-ViewingTypeLabel__text--free">無料</div></div>'+
+          '<div class="c-vod-EpisodePlayerContainer__play-button-overlay"><button class="com-tv-PlayActionButton">視聴する</button></div>';
+        window.presses=0;
+        document.querySelector('button').onclick=()=>{
+            ++presses;
+            const prompt=document.createElement('div');
+            prompt.className='com-onboarding-OnboardingModalDemographicSurvey__body';
+            prompt.textContent='Test';
+            document.body.append(prompt);
+        };
+        return !!window.__vrcPlayback;
+    })())JS")!=L"true") return 52;
+    auto tick=[&] {pump(40);web.updateInteraction(nullptr);web.sync({});};
+    for(int i=0;i<60 && web.hidden;++i) tick();
+    if(!web.needsInteraction() || web.hidden) return 53;
+    web.sync({100});
+    if(web.feedback) return 54;
+    for(int i=0;i<18;++i) tick();
+    if(!web.needsInteraction() || web.hidden || evaluate(web,L"presses")!=L"1") return 55;
+    evaluate(web,L"document.querySelector('.com-onboarding-OnboardingModalDemographicSurvey__body').remove()");
+    for(int i=0;i<50 && !web.hidden;++i) tick();
+    if(web.needsInteraction() || !web.hidden || web.startup || evaluate(web,L"presses")!=L"1") return 56;
+    std::wcout<<L"Verified one free play request, interactive survey and automatic return"<<std::endl;
     return 0;
 }
 
@@ -460,6 +501,9 @@ int shortcutTrial(const fs::path& base) {
     web.installPlayback(WebPlayer::pageCondition(localTest::page),PlaybackSite::prime);
     check_hresult(web.view->Navigate(localTest::page));
     const auto deadline=GetTickCount64()+6000;
+    while(!web.navigation->atPlayer() && GetTickCount64()<deadline) pump(40);
+    if(!web.navigation->atPlayer()) return 40;
+    evaluate(web,L"document.body.id='dv-web-player';player.className='atvwebplayersdk-video-surface'");
     while(GetTickCount64()<deadline) {
         pump(50);
         if(web.navigation->atPlayer() && evaluate(web,
@@ -664,7 +708,8 @@ int wmain(int argc,wchar_t** argv) try {
         if(mode==Mode::Shortcut) return shortcutTrial(base.parent_path());
         if(mode==Mode::Login) {
             if(int result=loginTrial(base.parent_path(),true)) return result;
-            return loginTrial(base.parent_path(),false);
+            if(int result=loginTrial(base.parent_path(),false)) return result;
+            return surveyTrial(base.parent_path());
         }
         WebPlayer web;
         return syncTrial(web,base.parent_path());

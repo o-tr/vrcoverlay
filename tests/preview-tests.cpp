@@ -18,19 +18,31 @@ void playbackRedirects() {
         require(route.starting(route.entry,1) && !route.atPlayer(),"Premature Prime startup");
         route.completed(1,true,page,100);
         require(route.atPlayer(),"Prime stripped autoplay");
-        route.changed(L"https://www.amazon.co.jp/ap/signin",200);
-        require(!route.atPlayer(),"Prime keyboard shortcut allowed outside player");
+        const auto revision=route.playerRevision();
+        route.changed(route.entry,150);
+        require(revision && route.playerRevision() && route.playerRevision()!=revision,
+                "Stale Prime startup result accepted across a URL change");
+        const auto challenge=L"https://www.amazon.co.jp/ap/signin?ref=watch";
+        require(route.starting(challenge,2) && route.signingIn() && !route.playerRevision(),
+                "Prime sign-in in Japan was blocked or kept shortcut control");
+        route.completed(2,true,challenge,200);
+        require(route.poll(900)==Action::none,"Navigated during an Amazon challenge");
     }
     for(auto page:{L"https://www.nicovideo.jp/watch/sm123",L"https://www.nicovideo.jp/watch/so123"}) {
         PlaybackNavigation route(page);
         require(route.site==PlaybackSite::nico && route.entry==page,"Nico route changed");
     }
+    const auto episode=L"https://abema.tv/video/episode/12-34_s1_p5";
+    PlaybackNavigation abema(episode);
+    require(abema.site==PlaybackSite::abema && abema.entry==episode,"ABEMA episode route changed");
     for(auto page:{L"https://www.amazon.co.jp.example/gp/video/detail/abc",
                    L"https://www.primevideo.com/detail/abc/extra",L"https://www.amazon.co.jp/ap/signin",
                    L"https://www.primevideo.com/detail/abc?custom=1",L"https://www.nicovideo.jp/watch/sm",
                    L"https://www.nicovideo.jp/watch/sm123?custom=1",L"https://www.nicovideo.jp/watch/so2/",
                    L"https://www.nicovideo.jp/watch/sm1extra",L"https://www.nicovideo.jp.example/watch/so1",
-                   L"https://www.netflix.com/watch/123"}) {
+                   L"https://abema.tv/video/episode/",L"https://abema.tv/video/episode/x?custom=1",
+                   L"https://abema.tv/video/title/12-34",L"https://abema.tv/now-on-air/example",
+                   L"https://abema.tv.example/video/episode/x",L"https://www.netflix.com/watch/123"}) {
         PlaybackNavigation route(page);
         require(route.site==PlaybackSite::standard && route.entry==page,"Unexpected site-specific control");
     }
@@ -61,6 +73,7 @@ void playbackRedirects() {
         require(route.poll(3000)==Action::none,"Failed navigation finished sign-in");
         require(route.starting(home,3),"Blocked landing retry");
         route.completed(3,true,home,3100);
+        if(auto check=route.beginHomeCheck(3100)) route.homeReady(check,3100);
         require(route.poll(3200)==Action::none && route.poll(3700)==Action::returnToPlayer &&
                 route.original==page && route.poll(4700)==Action::none,"Did not return once to original QR");
         require(route.starting(login,4),"Blocked second challenge");
@@ -80,6 +93,25 @@ void playbackRedirects() {
                 "Competed with site's own redirect");
     }
     const std::wstring page=L"https://www.netflix.com/watch/123";
+    PlaybackNavigation trailer(page);
+    const auto publicTitle=L"https://www.netflix.com/jp/title/123";
+    require(trailer.starting(page,1) && trailer.starting(L"https://www.netflix.com/title/123",1) &&
+            trailer.signingIn() && trailer.starting(publicTitle,1),"Netflix trailer redirect went to the overlay");
+    trailer.completed(1,true,publicTitle,100);
+    require(!trailer.atPlayer() && trailer.signingIn() && trailer.poll(6000)==Action::none,
+            "Returned to a trailer without a login");
+    require(trailer.starting(L"https://www.netflix.com/jp/login",2) && trailer.starting(publicTitle,2),
+            "Netflix login or localized title rejected");
+    trailer.completed(2,true,publicTitle,6200);
+    require(trailer.poll(7000)==Action::returnToPlayer && trailer.starting(page,3) && trailer.starting(publicTitle,3),
+            "Netflix login did not return to the requested watch URL");
+    trailer.completed(3,true,publicTitle,7200);
+    require(trailer.poll(14000)==Action::none && trailer.signingIn(),"Netflix trailer reload loop");
+    require(trailer.starting(page,4),"Blocked Netflix player after trailer");
+    trailer.completed(4,true,page,14100);
+    require(trailer.poll(14500)==Action::resume && trailer.atPlayer(),"Netflix player never resumed");
+    trailer.changed(publicTitle,15000);
+    require(trailer.poll(16000)==Action::none && trailer.signingIn(),"Reused an earlier login on a new trailer");
     PlaybackNavigation route(page);
     for(auto uri:{L"http://www.netflix.com/login",L"https://www.netflix.com.example/login",
                   L"https://www.netflix.com@other.example/login",L"https://account.nicovideo.jp/login",
@@ -92,6 +124,33 @@ void playbackRedirects() {
     require(route.signingIn() && route.poll(1100)==Action::none,"Interrupted profile or help page");
     const auto login=L"https://www.netflix.com/jp/login";
     const auto home=L"https://www.netflix.com/browse";
+    PlaybackNavigation direct(page);
+    require(direct.starting(page,1) && direct.starting(home,1),"Blocked direct Netflix home redirect");
+    direct.completed(1,true,home,100);
+    require(direct.signingIn() && direct.poll(3000)==Action::none,"Direct profile picker was bypassed");
+    direct.homeReady(direct.beginHomeCheck(3100),3200);
+    require(direct.poll(4000)==Action::returnToPlayer && direct.starting(page,2),"No direct profile return");
+    direct.completed(2,true,page,4100);
+    require(direct.poll(4500)==Action::resume,"Reopened Netflix player stayed hidden");
+    direct.changed(home,4600);
+    require(!direct.signingIn() && !direct.beginHomeCheck(5200),"Took over manual catalogue navigation");
+    require(direct.starting(home,3),"Blocked manual Netflix home navigation");
+    direct.completed(3,true,home,5300);
+    require(!direct.signingIn(),"Reloading a manual catalogue page forced a return");
+    PlaybackNavigation chooser(page);
+    require(chooser.starting(L"https://www.netflix.com/ProfilesGate",1) && chooser.starting(home,1),
+            "Blocked Netflix profile picker");
+    chooser.completed(1,true,home,100);
+    const auto firstCheck=chooser.beginHomeCheck(200);
+    require(firstCheck && !chooser.beginHomeCheck(450) && chooser.poll(5000)==Action::none,
+            "Reloaded during Netflix profile selection");
+    chooser.changed(L"https://www.netflix.com/jp/browse",5100);
+    chooser.homeReady(firstCheck,5200);
+    require(chooser.poll(6000)==Action::none,"Stale catalogue callback changed navigation");
+    const auto current=chooser.beginHomeCheck(6100);
+    chooser.homeReady(current,6200);
+    require(current && chooser.poll(6500)==Action::none && chooser.poll(6800)==Action::returnToPlayer &&
+            !chooser.beginHomeCheck(12000),"Did not reopen exactly once after profile selection");
     PlaybackNavigation spa(page);
     require(spa.starting(login,1) && spa.signingIn(),"Localized login missed");
     spa.completed(1,true,login,100);
@@ -109,6 +168,7 @@ void playbackRedirects() {
     require(spa.poll(2400)==Action::resume,"Natural return navigated twice");
     spa.changed(login,8000);
     spa.changed(home,8100);
+    spa.homeReady(spa.beginHomeCheck(8100),8100);
     require(spa.poll(8800)==Action::returnToPlayer,"Later sign-in was permanently blocked");
     auto custom=L"https://example.org/watch/1";
     PlaybackNavigation unknown(custom);
@@ -116,7 +176,11 @@ void playbackRedirects() {
             !unknown.starting(L"https://www.netflix.com/login",2),"Custom playback origin changed");
     auto prime=L"https://www.primevideo.com/detail/abc";
     PlaybackNavigation amazon(prime);
-    require(!amazon.starting(L"https://www.amazon.com/unrelated",1),"Broad Amazon redirect");
+    for(auto url:{L"https://www.amazon.com/unrelated",L"https://www.amazon.co.jp/cart",
+                  L"https://www.amazon.co.jp/gp/video/detail/abc",L"https://www.amazon.co.jp/appliances",
+                  L"https://www.amazon.co.jp/gp/sign-in-example",L"https://www.amazon.co.jp.example/ap/signin",
+                  L"https://www.amazon.co.jp@other.example/ap/signin",L"http://www.amazon.co.jp/ap/signin"})
+        require(!amazon.starting(url,1) && !loginServiceFor(prime)->permits(url),"Broad Amazon redirect");
 }
 
 int wmain(int argc,wchar_t** argv) try {

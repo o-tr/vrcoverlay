@@ -23,7 +23,7 @@ $samples=@(foreach($line in Get-Content -LiteralPath (Join-Path $Folder 'anchor.
     $ref=if($jump){$refs[2]}else{$refs[1]}
     $actual=$data[1]
     $expected=($t-$ref.start)/1000+$ref.offset
-    if(!$firstSeek -and $data[0] -eq 'called'){$firstSeek=$t}
+    if(!$firstSeek -and $data[0] -in 'called','media-seek'){$firstSeek=$t}
     $elapsed=if($jump){$t-$ref.since}elseif($firstSeek){$t-$firstSeek}else{-1}
     # A fixed settling window includes every later sample irrespective of the
     # controller's own label. Do not select only "aligned" feedback.
@@ -51,7 +51,7 @@ foreach($segment in $segments){
     $errors=@($group | Where-Object { $_.settled -and $null -ne $_.drift_s } |
         ForEach-Object {[Math]::Abs($_.drift_s)} | Sort-Object)
     if(!$errors.Count){throw "No measurements for $segment"}
-    $called=@($group | Where-Object state -eq 'called').Count
+    $called=@($group | Where-Object state -in 'called','media-seek').Count
     $missing=@($group | Where-Object {$_.settled -and $null -eq $_.drift_s}).Count
     $p95=$errors[[Math]::Ceiling(.95*$errors.Count)-1]
     $mean=[Math]::Round(($errors|Measure-Object -Average).Average,5)

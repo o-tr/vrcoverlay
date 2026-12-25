@@ -107,12 +107,17 @@ if(NODE_EXECUTABLE)
 endif()
 target_sources(phase0 PRIVATE tracking.cpp)
 target_link_libraries(phase0 PRIVATE anchor d3dcompiler)
-set(playback_script "${CMAKE_CURRENT_SOURCE_DIR}/playback/media-session.js")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${playback_script}")
-file(READ "${playback_script}" MEDIA_SESSION_JS)
-# MSVC limits single wide literals to about 8K characters. Keep the
-# newlines (including those terminating JS comments) in adjacent literals.
-string(REPLACE "\n" "\n)PLAYER\"\nLR\"PLAYER(" MEDIA_SESSION_JS "${MEDIA_SESSION_JS}")
+function(bundle_player_script file variable)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/playback/${file}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+    file(READ "${source}" script)
+    # MSVC limits single wide literals to about 8K characters. Preserve
+    # newlines (including those ending JS comments) in adjacent literals.
+    string(REPLACE "\n" "\n)PLAYER\"\nLR\"PLAYER(" script "${script}")
+    set(${variable} "${script}" PARENT_SCOPE)
+endfunction()
+bundle_player_script(media-session.js MEDIA_SESSION_JS)
+bundle_player_script(netflix-catalogue.js NETFLIX_CATALOGUE_JS)
 configure_file(cmake/media-script.h.in "${CMAKE_CURRENT_BINARY_DIR}/media-script.h" @ONLY)
 add_executable(media-probe EXCLUDE_FROM_ALL tests/media-probe.cpp)
 target_include_directories(media-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")

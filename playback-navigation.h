@@ -6,17 +6,17 @@
 // Top-level navigation only. Build the entry URL from the policy-checked QR.
 // Never copy a return URL out of an authentication query.
 class PlaybackNavigation {
-    enum class Page { blocked, other, login, landing, target };
+    enum class Page { blocked, other, preview, login, netflixHome, landing, target };
     const LoginService* service;
     std::wstring root;
-    uint64_t navigationId{},due{},retryAfter{};
-    bool loading=false,login=false,returned=false,playerDocument=false,refreshed=false;
+    uint64_t navigationId{},due{},retryAfter{},revision{},nextHomeCheck{};
+    bool loading=false,login=false,visitedLogin=false,returned=false,playerDocument=false,refreshed=false;
+    bool openedPlayer=false;
     Page destination=Page::other;
     Page pending=Page::other;
 
     Page classify(std::wstring_view url) const {
-        const bool local=url.starts_with(root);
-        if(!local && (!service || !service->permits(url))) return Page::blocked;
+        if(!url.starts_with(root)) return service && service->permits(url) ? Page::login : Page::blocked;
         const auto withoutHash=url.substr(0,url.find(L'#'));
         const auto resource=withoutHash.substr(0,withoutHash.find(L'?'));
         if((original.find(L'?')==original.npos ? resource : withoutHash)==original)
@@ -26,18 +26,20 @@ class PlaybackNavigation {
         // Prime Video also uses /-/ja/ and /-/en/ paths.
         if(path.starts_with(L"/-/") && path.find(L'/',3)!=path.npos)
             path.remove_prefix(path.find(L'/',3));
-        if(root==L"https://www.netflix.com/" && path.size()>3 && path[3]==L'/' &&
+        const bool netflix=root==L"https://www.netflix.com/";
+        if(netflix && path.size()>3 && path[3]==L'/' &&
            path[1]>=L'a' && path[1]<=L'z' && path[2]>=L'a' && path[2]<=L'z')
             path.remove_prefix(3);
         const auto under=[path](std::wstring_view prefix) {
             return path.starts_with(prefix) && (path.size()==prefix.size() || path[prefix.size()]=='/');
         };
-        if(!local) {
-            if(url.starts_with(L"https://account.nicovideo.jp/")) return Page::login;
-            if(under(L"/ap") || under(L"/gp/sign-in")) return Page::login;
-            return Page::blocked;
-        }
+        // A signed-out watch request can land on a localized trailer page
+        // before any login page. Keep that trailer out of the VR overlay.
+        if(netflix && under(L"/title") && original.starts_with(L"https://www.netflix.com/watch/"))
+            return Page::preview;
+        if(netflix && under(L"/browse")) return Page::netflixHome;
         if(under(L"/login") || under(L"/signin") || under(L"/sign-in") || under(L"/auth") ||
+           (netflix && under(L"/signup")) ||
            under(L"/account") || under(L"/ap") || under(L"/gp/sign-in") ||
            under(L"/profiles") || under(L"/ProfilesGate") || under(L"/SwitchProfile"))
             return Page::login;
@@ -50,14 +52,21 @@ class PlaybackNavigation {
     }
 
     void observe(Page page,uint64_t now) {
-        if(page==Page::login) login=true;
+        ++revision;
+        if(page==Page::login) visitedLogin=true;
+        // A watch request may also land on /browse directly, without an
+        // intermediate ProfilesGate navigation. Don't take over a viewer's
+        // own navigation away from a working player.
+        if(page==Page::login || page==Page::preview ||
+           (page==Page::netflixHome && !openedPlayer)) login=true;
         pending=page;
         due=0;
         if(!login || loading) return;
         // Allow client-side redirects to finish and a fresh playback frame
         // to replace the login surface before capture is restarted.
         if(page==Page::target) due=now+200;
-        else if(page==Page::landing && !returned && now>=retryAfter) due=now+500;
+        else if((page==Page::landing || (page==Page::preview && visitedLogin)) &&
+                !returned && now>=retryAfter) due=now+500;
     }
 public:
     enum class Action { none, returnToPlayer, resume };
@@ -71,6 +80,19 @@ public:
           entry(site==PlaybackSite::prime?url+L"?autoplay=1":url) {}
     bool signingIn() const {return login;}
     bool atPlayer() const {return !login && !loading && pending==Page::target;}
+    uint64_t playerRevision() const {return atPlayer()?revision:0;}
+    // Netflix shows its profile picker and the catalogue at the same URL.
+    // Wait for the catalogue UI, ignoring results from a previous document.
+    uint64_t beginHomeCheck(uint64_t now) {
+        if(!login || loading || returned || due || pending!=Page::netflixHome ||
+           now<nextHomeCheck || now<retryAfter) return 0;
+        nextHomeCheck=now+500;
+        return revision;
+    }
+    void homeReady(uint64_t check,uint64_t now) {
+        if(check && check==revision && login && !loading && !returned && !due && pending==Page::netflixHome)
+            due=now+500;
+    }
     bool starting(std::wstring_view uri,uint64_t id) {
         auto page=classify(uri);
         if(page==Page::blocked) return false;
@@ -87,7 +109,9 @@ public:
         if(id!=navigationId) return;
         loading=false;
         if(success) playerDocument=destination==Page::target;
-        observe(success?classify(uri):Page::other,now);
+        const auto page=success?classify(uri):Page::other;
+        if(page==Page::target) openedPlayer=true;
+        observe(page,now);
     }
     Action poll(uint64_t now) {
         if(!due || now<due) return Action::none;
@@ -96,7 +120,7 @@ public:
         // has no document-start media observer. Load the QR once in that case.
         if(pending==Page::target) {
             if(playerDocument || refreshed) {
-                login=returned=refreshed=false;
+                login=visitedLogin=returned=refreshed=false;
                 return Action::resume;
             }
             refreshed=true;

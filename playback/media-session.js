@@ -63,7 +63,7 @@
   // A player may keep the feature's duration while it displays an ad counter.
   // Only test short visible labels. Never send page text to the host.
   function adVisible() {
-    const label=/^(?:広告|Ad(?:s|vertisement)?)\s*(?:$|[:：(\[（·・●\-0-9])/i;
+    const label=/^(?:広告|CM|Ad(?:s|vertisement)?)\s*(?:$|[:：(\[（·・●\-0-9]|をスキップ|の残り|が終了)/i;
     for(const e of document.querySelectorAll('[aria-label], [role="timer"], span, div')) {
       const name=e.getAttribute('aria-label');
       const text=e.childElementCount===0 ? e.textContent?.trim() : '';
@@ -86,10 +86,54 @@
       v=>v!==content && !v.paused && !v.ended && visible(v))) return null;
     return content;
   }
+  // Only accept a single playing video inside the actual feature player.
+  // Trailers on the detail page, the mini-player and hidden preloads cannot
+  // be selected for a write just because they have the largest layout.
+  function streamingContent() {
+    if((site!=="prime" && site!=="abema") || !onWatchPage()) return null;
+    let content=null;
+    for(const v of document.querySelectorAll("video")) {
+      if(v.ended || v.paused || !visible(v)) continue;
+      if(content || v.error || v.seeking || v.readyState<1 ||
+         v.clientWidth<window.innerWidth/2 || v.clientHeight<window.innerHeight/2) return null;
+      const box=v.getBoundingClientRect();
+      if(box.right<=0 || box.bottom<=0 || box.left>=window.innerWidth || box.top>=window.innerHeight)
+        return null;
+      if(site==="prime") {
+        if(!v.closest("#dv-web-player") || !v.closest(".atvwebplayersdk-video-surface")) return null;
+      } else if(!v.matches("video.com-a-Video__video-element") ||
+                !v.closest(".c-vod-EpisodePlayerContainer-screen .com-vod-VODScreen__player")) return null;
+      content=v;
+    }
+    return content;
+  }
+  let abemaRequested=false, abemaPrompt=false;
   // Called only on the requested top-level watch/detail page. The host stops
   // polling on completion so later user choices are never toggled back.
   function preparePlayer() {
     if(!onWatchPage()) return "wait";
+    if(site==="abema") {
+      // The first-play survey is a dialog on the episode page. Let the user
+      // handle it, without inspecting any answers or submitting the form.
+      const prompt=document.querySelector('.com-onboarding-OnboardingModalDemographicSurvey__body');
+      if(prompt && visible(prompt)) {abemaPrompt=true;return "input";}
+      if(abemaPrompt || document.querySelector('video')) return "done";
+      if(abemaRequested || document.querySelector('[role="dialog"],[role="alertdialog"]')) return "wait";
+      // The sidebar and recommendations can say "free" even for a paid title.
+      const free=document.querySelectorAll('.com-video-EpisodeTitleBlock .com-shared-viewing_type-ViewingTypeLabel__text--free');
+      if(free.length!==1 || !visible(free[0]) || free[0].textContent.trim()!=="無料" || adVisible()) return "wait";
+      if(handlers.has("play")) {
+        abemaRequested=true;
+        this.invoke("play");
+        return "wait";
+      }
+      const buttons=document.querySelectorAll('.c-vod-EpisodePlayerContainer__play-button-overlay button.com-tv-PlayActionButton');
+      const b=buttons[0];
+      if(buttons.length!==1 || !visible(b) || b.disabled || b.form || b.innerText.trim()!=="視聴する") return "wait";
+      abemaRequested=true;
+      b.click();
+      return "wait";
+    }
     if(site==="nico") {
       if(document.fullscreenElement) return "done";
       const v=nicoContent();
@@ -102,11 +146,9 @@
       return "fullscreen";
     }
     if(site!=="prime") return "done";
-    const videos=[...document.querySelectorAll("video")].filter(v=>!v.error && !v.ended &&
-      !v.paused && !v.seeking && v.readyState>=2 && v.clientWidth>=window.innerWidth/2 &&
-      v.clientHeight>=window.innerHeight/2 && visible(v));
-    if(videos.length!==1 || adVisible()) return "wait";
-    if(!videos[0].muted) return "done";
+    const content=streamingContent();
+    if(!content || content.readyState<2 || adVisible()) return "wait";
+    if(!content.muted) return "done";
     const focus=document.activeElement;
     if(focus?.isContentEditable || focus?.matches("input,textarea,select,iframe")) return "wait";
     return "unmute";
@@ -125,16 +167,29 @@
        (ms && (sync?.video===ms || candidate?.video===ms || pausedMedia===ms)))
       resetMedia();
   },true);
+  // Read each candidate's layout at most once. The common single-video
+  // page needs no layout reads to select a clock at all.
+  function largestVideo() {
+    const videos=document.querySelectorAll("video");
+    if(videos.length===1) return videos[0].ended ? null : videos[0];
+    let best=null,area=-1;
+    for(const video of videos) {
+      if(video.ended) continue;
+      const size=video.clientWidth*video.clientHeight;
+      if(size>area) {best=video;area=size;}
+    }
+    return best;
+  }
   // Prefer the site's published clock. Some sites only register action
   // handlers. In that case read media state without writing to the element.
   function playback(now) {
     const state=ms?.playbackState;
     const published=position && position.duration>0;
     let paused=state==="paused"?true:state==="playing"?false:null;
-    let video;
+    let video,content;
     if(!published || paused===null) {
-      video=nicoContent() ?? [...document.querySelectorAll("video")].filter(v=>!v.ended)
-        .sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];
+      if(site==="nico") content=nicoContent();
+      video=content ?? largestVideo();
       if(!video) return null;
       paused??=video.paused;
     }
@@ -144,10 +199,10 @@
       const age=position.paused?0:Math.max(0,now-position.when)/1000;
       const at=clamp(position.position+position.rate*age,0,position.duration);
       if(position.paused!==paused) position={...position,position:at,paused,when:now};
-      return {video:ms,currentTime:at,duration:position.duration,playbackRate:position.rate,
+      return {video:ms,content,currentTime:at,duration:position.duration,playbackRate:position.rate,
               paused,readyState:4};
     }
-    return {video,currentTime:video.currentTime,duration:video.duration,playbackRate:video.playbackRate,
+    return {video,content,currentTime:video.currentTime,duration:video.duration,playbackRate:video.playbackRate,
             paused,readyState:video.readyState,seeking:video.seeking,error:video.error};
   }
   function newSync(video) {
@@ -192,7 +247,7 @@
       if(!jump && loading) return result("waiting");
       // The ad indicator can appear later than the first decoded frames.
       // QR loss releases transport ownership, not the identity of the video.
-      if(contentSeconds || afterAd) {
+      if(contentSeconds || afterAd || site==="prime" || site==="abema") {
         if(candidate?.video!==v.video) candidate={video:v.video,since:now};
         if(now-candidate.since<2000) return ["content",null,null,null,second];
         afterAd=false;
@@ -254,10 +309,20 @@
         const requested=clamp(second+lead,0,Math.max(0,end-.05));
         const action=handlers.has("seekto")?"seekto":requested>=at?"seekforward":"seekbackward";
         const fallback=!handlers.has(action);
-        const content=fallback ? nicoContent() : null;
+        let content=null;
+        if(fallback) {
+          if(site==="nico") content=v.content===undefined ? nicoContent() : v.content;
+          else content=streamingContent();
+        }
         if(fallback && !content) return result("unavailable");
-        if(content && (content.readyState<1 || content.seeking || (moving && content.paused) ||
-           (v.video!==ms && v.video!==content))) return result("waiting");
+        if(content) {
+          if(content.readyState<1 || content.seeking || (moving && content.paused) ||
+             (v.video!==ms && v.video!==content) || !sameRate(content.playbackRate,1)) return result("waiting");
+          // If the site supplies its own clock it must describe this same video.
+          if(v.video===ms && (!Number.isFinite(content.duration) ||
+             Math.abs(content.duration-v.duration)>2 || Math.abs(content.currentTime-at)>1)) return result("waiting");
+          if(site!=="nico" && (!Number.isFinite(content.duration) || requested>=content.duration)) return result("waiting");
+        }
         s.lastJump=now;
         s.lastRequest=requested;
         s.loading=loading;
@@ -266,7 +331,7 @@
         if(content) {
           try {content.currentTime=requested;}
           catch {return result("threw",requested);}
-          return result("nico-seek",requested);
+          return result("media-seek",requested);
         }
         return result(this.invoke(action,action==="seekto"?requested:Math.abs(requested-at)),requested);
       }

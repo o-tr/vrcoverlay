@@ -1,4 +1,5 @@
 #pragma once
-// Bundle the tested script in the executable. Never load executable page
+// Bundle the tested scripts in the executable. Never load executable page
 // scripts from the current working directory.
 inline constexpr wchar_t mediaSessionScript[]=LR"PLAYER(@MEDIA_SESSION_JS@)PLAYER";
+inline constexpr wchar_t netflixCatalogueScript[]=LR"PLAYER(@NETFLIX_CATALOGUE_JS@)PLAYER";

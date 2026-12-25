@@ -32,10 +32,12 @@ struct WebPlayer {
         enum class Stage { waiting, pending, done, unmute };
         PlaybackSite site;
         ULONGLONG sent{};
+        uint64_t revision{};
         Stage stage=Stage::waiting;
+        bool needsInput=false;
     };
     std::shared_ptr<Startup> startup;
-    bool loginShown=false,autoOpened=false;
+    bool interactionShown=false,autoOpened=false;
     std::wstring target;
     static constexpr UINT toggleMessage=WM_APP+7;
     static constexpr DWORD transparent=WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT;
@@ -153,7 +155,8 @@ struct WebPlayer {
     // navigation. The site comes from the approved QR, never from a redirect.
     void installPlayback(std::wstring condition,PlaybackSite site) {
         target=std::move(condition);
-        const auto name=site==PlaybackSite::prime?L"prime":site==PlaybackSite::nico?L"nico":L"standard";
+        const auto name=site==PlaybackSite::prime?L"prime":site==PlaybackSite::nico?L"nico":
+                        site==PlaybackSite::abema?L"abema":L"standard";
         auto js=L"if("+target+L"){\n"+mediaSessionScript+L"('"+name+L"');\n}";
         auto result=std::make_shared<HRESULT>(E_PENDING);
         auto complete=Microsoft::WRL::Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
@@ -204,7 +207,7 @@ struct WebPlayer {
         if(f.state==L"manual-rate") return L"  手動速度";
         if(f.state==L"unavailable") return L"  操作待ち";
         if(f.state==L"threw") return L"  再生操作エラー";
-        if(f.state==L"called" || f.state==L"nico-seek" || f.state==L"settling") return L"  同期中";
+        if(f.state==L"called" || f.state==L"media-seek" || f.state==L"settling") return L"  同期中";
         wchar_t text[80]{};
         const auto mode=
             f.previous.motion==anchor::Motion::coast ? L"時刻推定中" : L"自動同期";
@@ -217,15 +220,17 @@ struct WebPlayer {
         using Stage=Startup::Stage;
         // F2 hands control to the viewer. Never undo a manual choice made
         // during startup, even if a script result is already in flight.
-        if(!hidden && navigation && navigation->atPlayer()) {
+        if(!hidden && !startup->needsInput && navigation && navigation->atPlayer()) {
             startup.reset();
             return;
         }
         auto& setup=*startup;
         const auto now=GetTickCount64();
-        const bool active=navigation && navigation->atPlayer() && !qrMuted && hidden;
+        const auto revision=navigation?navigation->playerRevision():0;
+        const bool active=revision && (setup.needsInput || (!qrMuted && hidden));
         if(setup.stage==Stage::done || setup.stage==Stage::unmute) {
-            if(setup.stage==Stage::unmute && setup.site==PlaybackSite::prime && active && now-setup.sent<500) {
+            if(setup.stage==Stage::unmute && setup.site==PlaybackSite::prime && active &&
+               setup.revision==revision && now-setup.sent<500) {
                 // Amazon documents M as a toggle. Deliver a single key pair to
                 // this WebView only, with no text input or system-wide keys.
                 const auto down=view->CallDevToolsProtocolMethod(L"Input.dispatchKeyEvent",
@@ -241,23 +246,25 @@ struct WebPlayer {
         if(!active || setup.stage==Stage::pending || now-setup.sent<500) return;
         const auto expr=L"("+target+L") && window.__vrcPlayback?.preparePlayer()";
         auto done=Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-            [weak=std::weak_ptr<Startup>(startup)](HRESULT hr,LPCWSTR data)->HRESULT {
+            [weak=std::weak_ptr<Startup>(startup),route=navigation](HRESULT hr,LPCWSTR data)->HRESULT {
                 auto s=weak.lock();
                 if(!s) return S_OK;
                 s->stage=Stage::waiting;
-                if(FAILED(hr) || !data) return S_OK;
+                if(FAILED(hr) || !data || route->playerRevision()!=s->revision) return S_OK;
                 const std::wstring_view reply(data);
-                if(reply==L"\"unmute\"") s->stage=Stage::unmute;
+                if(reply==L"\"input\"" && s->site==PlaybackSite::abema) s->needsInput=true;
+                else if(reply==L"\"unmute\"") s->stage=Stage::unmute;
                 else if(reply==L"\"done\"" || reply==L"\"fullscreen\"") s->stage=Stage::done;
                 return S_OK;
             });
         setup.stage=Stage::pending;
+        setup.revision=revision;
         setup.sent=now;
         if(FAILED(view->ExecuteScript(expr.c_str(),done.Get()))) setup.stage=Stage::waiting;
     }
 
     void sync(anchor::PlaybackTarget goal) {
-        if(signingIn()) {feedback.reset();return;}
+        if(needsInteraction()) {feedback.reset();return;}
         if(direct && startup) prepareSite();
         if(!direct || goal.seconds<0) {releaseSync();return;}
         auto now=GetTickCount64();
@@ -327,7 +334,9 @@ struct WebPlayer {
                 }).Get(),&token));
     }
 
-    bool signingIn() const {return navigation && navigation->signingIn();}
+    bool needsInteraction() const {
+        return (navigation && navigation->signingIn()) || (startup && startup->needsInput);
+    }
 
     // Observe only the top-level URL. Authentication stays in this WebView
     // so the site's own redirects, form submissions and challenges survive.
@@ -366,17 +375,34 @@ struct WebPlayer {
 
     // Change focus and navigate outside WebView callbacks. Respect F2 if
     // the user already had the controls open or hides them during sign-in.
-    void updateLogin(HWND preview) {
-        if(!signingIn()) return;
+    void updateInteraction(HWND preview) {
+        if(!navigation || !needsInteraction()) return;
         using Action=PlaybackNavigation::Action;
-        const auto action=navigation->poll(GetTickCount64());
+        const auto now=GetTickCount64();
+        if(auto check=navigation->beginHomeCheck(now)) {
+            auto ready=Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [route=navigation,check](HRESULT hr,LPCWSTR value)->HRESULT {
+                    if(SUCCEEDED(hr) && value && std::wstring_view(value)==L"true")
+                        route->homeReady(check,GetTickCount64());
+                    return S_OK;
+                });
+            view->ExecuteScript(netflixCatalogueScript,ready.Get());
+        }
+        auto action=navigation->poll(now);
+        if(startup && startup->needsInput) {
+            if(navigation->signingIn()) startup.reset();
+            else if(startup->stage==Startup::Stage::done || !navigation->atPlayer()) {
+                startup.reset();
+                action=Action::resume;
+            } else prepareSite();
+        }
         if(action==Action::resume) {
             if(autoOpened && !hidden) toggle(preview);
-            loginShown=autoOpened=false;
+            interactionShown=autoOpened=false;
             return;
         }
-        if(!loginShown) {
-            loginShown=true;
+        if(!interactionShown) {
+            interactionShown=true;
             autoOpened=hidden;
             if(autoOpened) toggle(preview);
         }

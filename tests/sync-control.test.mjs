@@ -4,6 +4,39 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 
 const script=readFileSync(new URL('../playback/media-session.js',import.meta.url),'utf8');
+const catalogue=readFileSync(new URL('../playback/netflix-catalogue.js',import.meta.url),'utf8');
+
+test('Netflix waits for visible catalogue controls on a complete browse page',()=>{
+  const origin='https://www.netflix.com';
+  const location=new URL(origin+'/browse');
+  const link={getClientRects:()=>[{}],checkVisibility:()=>true,
+    get textContent(){assert.fail('Read link text')}};
+  let links=[],nav=null;
+  const document={readyState:'complete',querySelector:s=>{
+    assert.equal(s,'nav,[role="navigation"],[data-uia*="navigation" i]');
+    return nav;
+  },querySelectorAll:s=>{
+    assert.equal(s,'a[href*="/browse/my-list"],a[href*="/browse/genre/"]');
+    return links;
+  }};
+  const ready=()=>runInNewContext(catalogue,{document,location});
+  assert.equal(ready(),false);
+  nav={};
+  assert.equal(ready(),false);
+  links=[{getClientRects:()=>[]},{getClientRects:()=>[{}],checkVisibility:()=>false}];
+  assert.equal(ready(),false);
+  links.push(link);
+  assert.equal(ready(),true);
+  document.readyState='interactive';
+  assert.equal(ready(),false);
+  document.readyState='complete';
+  location.pathname='/jp/browse/genre/10';
+  assert.equal(ready(),true);
+  for(const href of ['/ProfilesGate','/login','/browse-extra','https://www.netflix.com.example/browse']) {
+    location.href=new URL(href,origin).href;
+    assert.equal(ready(),false);
+  }
+});
 
 // Discrete-time transport with a video position the controller can only read.
 // Both the wall clock and any imprecision of the registered seek are explicit.
@@ -96,7 +129,7 @@ test('Nico seeks the feature only when no applicable Media Session action exists
   assert.equal(p.api.align(500,'running')[0],'called');
   assert.deepEqual(p.seeks,[1800,480]);
   assert.deepEqual(p.writes,[]);
-  assert.equal(p.api.align(12,'running')[0],'nico-seek');
+  assert.equal(p.api.align(12,'running')[0],'media-seek');
   assert.deepEqual(p.writes,[12]);
   p.ms.setActionHandler('seekto',()=>{throw Error('site refused')});
   assert.equal(p.api.align(1800,'running')[0],'threw');
@@ -114,7 +147,7 @@ test('Nico can jump past unbuffered content without Media Session and respects m
   p.video.playbackRate=1;
   p.video.readyState=1;
   p.video.duration=25;
-  assert.equal(p.api.align(1800,'running')[0],'nico-seek');
+  assert.equal(p.api.align(1800,'running')[0],'media-seek');
   assert.equal(p.api.align(1800,'running')[0],'settling');
   assert.deepEqual(p.writes,[1800]);
 });
@@ -192,13 +225,170 @@ test('Nico sets browser mode at document start and preserves all other preferenc
     stored=raw;
     const p=nicoFixture({localStorage});
     assert.equal(stored,raw);
-    assert.equal(p.api.align(1800,'running')[0],'nico-seek');
+    assert.equal(p.api.align(1800,'running')[0],'media-seek');
   }
   assert.ok(nicoFixture({localStorage:{getItem(){throw Error('unavailable')}}}).api);
 });
 
+function abemaFixture() {
+  const p=fixture({url:'https://abema.tv/video/episode/12-34_s1_p5',site:'abema'});
+  p.ms.setActionHandler('play',null);
+  p.videos.length=0;
+  const visible={clientWidth:100,clientHeight:32,getClientRects:()=>[{}]};
+  p.badges=[{...visible,textContent:'無料'}];
+  p.buttons=[{...visible,innerText:'視聴する',click:()=>p.control.push('click')}];
+  p.dialog=null;
+  p.prompt=null;
+  const {querySelectorAll}=p.document;
+  p.document.querySelectorAll=s=>{
+    if(s==='.com-video-EpisodeTitleBlock .com-shared-viewing_type-ViewingTypeLabel__text--free') return p.badges;
+    if(s==='.c-vod-EpisodePlayerContainer__play-button-overlay button.com-tv-PlayActionButton') return p.buttons;
+    return querySelectorAll(s);
+  };
+  p.document.querySelector=s=>{
+    if(s==='.com-onboarding-OnboardingModalDemographicSurvey__body') return p.prompt;
+    if(s==='video') return p.videos[0];
+    if(s==='[role="dialog"],[role="alertdialog"]') return p.dialog;
+    assert.fail('Unexpected interaction with '+s);
+  };
+  return p;
+}
+
+test('ABEMA prefers a registered play action and never retries an action or a button click',()=>{
+  for(const action of ['play','click']) {
+    const p=abemaFixture();
+    if(action==='play') p.ms.setActionHandler('play',()=>p.control.push('play'));
+    assert.equal(p.api.preparePlayer(),'wait');
+    p.ms.setActionHandler('play',null);
+    assert.equal(p.api.preparePlayer(),'wait');
+    assert.deepEqual(p.control,[action]);
+    p.videos.push(p.video);
+    assert.equal(p.api.preparePlayer(),'done');
+  }
+});
+
+test('ABEMA ignores paid, ambiguous, obscured and off-page controls',()=>{
+  for(const change of [
+    p=>{p.badges.length=0},
+    p=>p.badges.push({...p.badges[0]}),
+    p=>{p.badges[0].textContent='プレミアム'},
+    p=>{p.badges[0].checkVisibility=()=>false},
+    p=>{p.buttons.length=0},
+    p=>p.buttons.push({...p.buttons[0]}),
+    p=>{p.buttons[0].disabled=true},
+    p=>{p.buttons[0].form={}},
+    p=>{p.buttons[0].innerText='登録して視聴する'},
+    p=>{p.buttons[0].getClientRects=()=>[]},
+    p=>{p.dialog={}},
+    p=>p.label('広告'),
+    p=>{p.location.pathname='/video/episode/12-34_s1_p6'},
+    p=>{p.videos.push(p.video)}
+  ]) {
+    const p=abemaFixture();
+    change(p);
+    p.api.preparePlayer();
+    assert.deepEqual(p.control,[]);
+  }
+});
+
+test('ABEMA yields to the initial survey and never reads answers or resubmits',()=>{
+  const p=abemaFixture();
+  assert.equal(p.api.preparePlayer(),'wait');
+  p.prompt={clientWidth:300,clientHeight:200,getClientRects:()=>[{}],
+    get value(){assert.fail('read survey')},get textContent(){assert.fail('read survey')}};
+  assert.equal(p.api.preparePlayer(),'input');
+  assert.equal(p.api.preparePlayer(),'input');
+  p.prompt=null;
+  assert.equal(p.api.preparePlayer(),'done');
+  assert.deepEqual(p.control,['click']);
+});
+
+function streamingFixture(site,options={}) {
+  const url=site==='prime' ? 'https://www.amazon.co.jp/gp/video/detail/abc?autoplay=1' :
+    'https://abema.tv/video/episode/12-34_s1_p5';
+  const p=fixture({url,site,...options});
+  const selectors=site==='prime' ? ['#dv-web-player','.atvwebplayersdk-video-surface'] :
+    ['.c-vod-EpisodePlayerContainer-screen .com-vod-VODScreen__player'];
+  p.video.closest=s=>selectors.includes(s) ? {} : null;
+  p.video.matches=s=>site==='abema' && s==='video.com-a-Video__video-element';
+  p.video.getBoundingClientRect=()=>({left:0,top:0,right:1280,bottom:720});
+  p.ms.setActionHandler('seekto',null);
+  const read=Object.getOwnPropertyDescriptor(p.video,'currentTime').get;
+  p.writes=[];
+  Object.defineProperty(p.video,'currentTime',{get:read,set:value=>p.writes.push(value)});
+  return p;
+}
+
+for(const site of ['prime','abema']) {
+  test(site+' uses the exact feature only in the absence of a matching seek action',()=>{
+    const p=streamingFixture(site);
+    assert.equal(p.api.align(1800,'running')[0],'content');
+    p.advance(2100);
+    p.ms.setActionHandler('seekto',({seekTime})=>p.seeks.push(seekTime));
+    p.ms.setActionHandler('seekforward',({seekOffset})=>p.seeks.push(seekOffset));
+    assert.equal(p.api.align(1800,'running')[0],'called');
+    p.ms.setActionHandler('seekto',null);
+    assert.equal(p.api.align(340,'running')[0],'called');
+    assert.deepEqual(p.seeks,[1800,317.9]);
+    assert.deepEqual(p.writes,[]);
+    assert.equal(p.api.align(10,'running')[0],'media-seek');
+    assert.deepEqual(p.writes,[10]);
+    p.ms.setActionHandler('seekto',()=>{throw Error('refused')});
+    assert.equal(p.api.align(1800,'running')[0],'threw');
+    assert.deepEqual(p.writes,[10]);
+  });
+
+  test(site+' allows a distant, unbuffered seek but ignores small drift and manual controls',()=>{
+    const p=streamingFixture(site,{noSession:true});
+    p.api.align(1800,'running');
+    p.advance(2000);
+    assert.equal(p.api.align(23,'running')[0],'aligned');
+    p.video.playbackRate=1.25;
+    assert.equal(p.api.align(1800,'running')[0],'manual-rate');
+    p.video.playbackRate=1;
+    p.video.paused=true;
+    assert.equal(p.api.align(1800,'running')[0],'paused');
+    p.video.paused=false;
+    p.video.readyState=1;
+    assert.equal(p.api.align(1800,'running')[0],'media-seek');
+    assert.equal(p.api.align(1800,'running')[0],'settling');
+    assert.deepEqual(p.writes,[1800]);
+  });
+
+  test(site+' cannot seek a preview, another title, an ad or an ambiguous player',()=>{
+    for(const change of [
+      p=>{p.video.closest=()=>null},
+      p=>{p.video.checkVisibility=()=>false},
+      p=>{p.video.clientWidth=220},
+      p=>{p.video.getBoundingClientRect=()=>({right:-1})},
+      p=>p.videos.push({...p.video,clientWidth:50}),
+      p=>{p.video.error={}},
+      p=>{p.video.seeking=true},
+      p=>{p.video.duration=15},
+      p=>{p.video.duration=Infinity},
+      p=>{p.location.pathname+='_other'},
+      p=>p.label('CM 0:15'),
+      p=>p.label('広告をスキップ')
+    ]) {
+      const p=streamingFixture(site);
+      p.api.align(1800,'running');
+      p.advance(2100);
+      change(p);
+      p.api.align(1800,'running');
+      assert.deepEqual(p.writes,[]);
+    }
+    const p=streamingFixture(site);
+    p.ms.playbackState='playing';
+    p.ms.setPositionState({position:300,duration:9000});
+    p.api.align(1800,'running');
+    p.advance(2100);
+    assert.equal(p.api.align(1800,'running')[0],'waiting');
+    assert.deepEqual(p.writes,[]);
+  });
+}
+
 test('Prime requests a shortcut only for a single muted, playing feature with safe focus',()=>{
-  const p=fixture({url:'https://www.amazon.co.jp/gp/video/detail/abc?autoplay=1',site:'prime'});
+  const p=streamingFixture('prime');
   const prepare=()=>p.api.preparePlayer();
   p.video.muted=false;
   assert.equal(prepare(),'done');
@@ -220,6 +410,40 @@ test('Prime requests a shortcut only for a single muted, playing feature with sa
   p.document.activeElement=null;
   assert.equal(prepare(),'unmute');
   assert.equal(p.video.muted,true);
+});
+
+test('selecting the read-only clock scans video sizes once and preserves ties',()=>{
+  const p=fixture();
+  let reads=0;
+  function candidate(width,at,ended=false) {
+    return {...p.video,currentTime:at,ended,
+      get clientWidth(){++reads;return width},get clientHeight(){++reads;return 100}};
+  }
+  p.videos.splice(0,1,candidate(100,20));
+  assert.equal(p.api.align(20)[1],20);
+  assert.equal(reads,0);
+  p.videos.push(candidate(500,25),candidate(1000,33,true),candidate(300,28),candidate(500,31));
+  assert.equal(p.api.align(25)[1],25);
+  assert.equal(reads,8);
+  assert.deepEqual(p.seeks,[]);
+});
+
+test('Nico reuses the same verified feature for the clock and the fallback seek',()=>{
+  const p=nicoFixture();
+  let scans=0;
+  const query=p.document.querySelectorAll;
+  p.document.querySelectorAll=s=>{
+    if(s==='video[data-name="video-content"]') ++scans;
+    return query(s);
+  };
+  assert.equal(p.api.align(1800)[0],'media-seek');
+  assert.equal(scans,1);
+  p.ms.playbackState='playing';
+  p.ms.setPositionState({duration:9000,position:20});
+  p.advance(800);
+  assert.equal(p.api.align(50)[0],'media-seek');
+  assert.equal(scans,2);
+  assert.deepEqual(p.writes,[1800,50]);
 });
 
 test('the published Media Session clock wins without inspecting the video',()=>{

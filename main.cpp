@@ -369,7 +369,7 @@ int wmain(int argc,wchar_t** argv) try {
             ready=tracker.tick(ctx.get(),overlay.shown);
             const auto& url=tracker.url();
             if(ready && player && playingUrl!=url) closePlayer();
-            if(player && player->web.signingIn()) {
+            if(player && player->web.needsInteraction()) {
                 // Stop the capture before revealing the controls. Discard
                 // the pool as well as the last texture so no login frame
                 // can enter the preview or be replayed on reacquisition.
@@ -379,14 +379,14 @@ int wmain(int argc,wchar_t** argv) try {
                     player->close();
                     crop=Crop{};
                 }
-                player->web.updateLogin(wnd);
+                player->web.updateInteraction(wnd);
             }
             // Both deadlines start at the last matching QR, including a
             // single corner. The separate login view has no QR lifetime.
             if(ready) lastQr=tracker.lastSeen();
-            const bool inLogin=player && player->web.signingIn();
+            const bool awaitingInput=player && player->web.needsInteraction();
             if(player && playerTimeout && now>=lastQr+playerTimeout*1000 &&
-               !(inLogin && !player->web.hidden)) {
+               !(awaitingInput && !player->web.hidden)) {
                 std::wcout<<L"Closing idle player missing_ms="<<now-lastQr<<std::endl;
                 closePlayer();
             }
@@ -401,8 +401,8 @@ int wmain(int argc,wchar_t** argv) try {
                     preview.waitText(L"QR を再検出するまで映像と音声をオフにしています",false);
                 }
             }
-            if(player && inLogin) {
-                preview.waitText(L"ログイン待ちです。F2 で操作画面を表示・非表示にできます",false);
+            if(player && awaitingInput) {
+                preview.waitText(L"サイトでの操作待ちです。F2 で操作画面を表示・非表示にできます",false);
             } else if(player && !player->source) {
                 player->capture(player->web.window,device);
                 size=player->size;
@@ -434,7 +434,7 @@ int wmain(int argc,wchar_t** argv) try {
             if(!ready || !player) overlay.visible(false);
             if(player) player->web.sync(ready?tracker.playback():anchor::PlaybackTarget{});
             if(now>=nextTitle) {
-                std::wstring sync=player && inLogin ? L"  ログイン待ち" :
+                std::wstring sync=player && awaitingInput ? L"  サイトでの操作待ち" :
                                   player && player->web.direct ? player->web.syncStatus():L"";
                 SetWindowTextW(wnd,(tracker.status()+sync+L"   |   F5 再検出   |   "+caption).c_str());
                 nextTitle=now+250;

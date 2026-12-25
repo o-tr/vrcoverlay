@@ -3,13 +3,12 @@
 #include <algorithm>
 #include <string_view>
 
-enum class PlaybackSite { standard, prime, nico };
+enum class PlaybackSite { standard, prime, nico, abema };
 
 struct LoginService {
     const wchar_t* label;
     std::string_view playbackRoot;
     const wchar_t* page;
-    std::wstring_view alternateRoot{};
     PlaybackSite controls=PlaybackSite::standard;
     std::wstring_view watchPath{},alternatePath{};
 
@@ -36,23 +35,29 @@ struct LoginService {
             [&](const auto& rule){return rule.starts_with(playbackRoot);});
     }
 
-    // The dedicated login window can follow either origin. During playback
-    // only specific sign-in routes on an additional origin are accepted.
+    // Both the dedicated login view and playback use this origin policy.
+    // PrimeVideo.com sends Japanese visitors to Amazon.co.jp for sign-in.
     bool permits(std::wstring_view url) const {
         const std::wstring_view entry=page;
-        return url.starts_with(entry.substr(0,entry.find(L'/',8)+1)) ||
-               (!alternateRoot.empty() && url.starts_with(alternateRoot));
+        if(owns(url) || url.starts_with(entry.substr(0,entry.find(L'/',8)+1))) return true;
+        if(playbackRoot!="https://www.primevideo.com/") return false;
+        if(!url.starts_with(L"https://www.amazon.com/") && !url.starts_with(L"https://www.amazon.co.jp/"))
+            return false;
+        auto path=url.substr(url.find(L'/',8));
+        path=path.substr(0,path.find_first_of(L"?#"));
+        return path==L"/ap" || path.starts_with(L"/ap/") ||
+               path==L"/gp/sign-in" || path.starts_with(L"/gp/sign-in/");
     }
 };
 
 inline constexpr LoginService loginServices[]{
     {L"Netflix","https://www.netflix.com/",L"https://www.netflix.com/login"},
-    {L"Prime Video","https://www.primevideo.com/",L"https://www.primevideo.com/-/ja/",L"https://www.amazon.com/",
+    {L"Prime Video","https://www.primevideo.com/",L"https://www.primevideo.com/-/ja/",
         PlaybackSite::prime,L"detail/",L"-/ja/detail/"},
-    {L"Amazon.co.jp","https://www.amazon.co.jp/",L"https://www.amazon.co.jp/gp/video/storefront/",{},
+    {L"Amazon.co.jp","https://www.amazon.co.jp/",L"https://www.amazon.co.jp/gp/video/storefront/",
         PlaybackSite::prime,L"gp/video/detail/"},
-    {L"ABEMA","https://abema.tv/",L"https://abema.tv/account"},
-    {L"ニコニコ動画","https://www.nicovideo.jp/",L"https://account.nicovideo.jp/login",L"https://www.nicovideo.jp/",
+    {L"ABEMA","https://abema.tv/",L"https://abema.tv/account",PlaybackSite::abema,L"video/episode/"},
+    {L"ニコニコ動画","https://www.nicovideo.jp/",L"https://account.nicovideo.jp/login",
         PlaybackSite::nico,L"watch/sm",L"watch/so"}
 };
 

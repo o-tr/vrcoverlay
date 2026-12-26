@@ -2,6 +2,7 @@
 #include <wrl.h>
 #include <WebView2EnvironmentOptions.h>
 #include <memory>
+#include <optional>
 #include <chrono>
 #include <cmath>
 #include "playback-clock.h"
@@ -28,13 +29,18 @@ struct WebPlayer {
     };
     std::shared_ptr<Feedback> feedback;
     std::shared_ptr<PlaybackNavigation> navigation;
+    struct EpisodeFrame {double left{},top{},width{},height{};};
+    struct Viewport {RECT bounds;double zoom;uint64_t revision;};
+    std::optional<Viewport> originalView;
     struct Startup {
-        enum class Stage { waiting, pending, done, unmute };
+        enum class Stage { waiting, pending, done, unmute, frame, resume };
         PlaybackSite site;
         ULONGLONG sent{};
         uint64_t revision{};
         Stage stage=Stage::waiting;
         bool needsInput=false;
+        EpisodeFrame frame{};
+        unsigned adjustments{};
     };
     std::shared_ptr<Startup> startup;
     bool interactionShown=false,autoOpened=false;
@@ -105,8 +111,15 @@ struct WebPlayer {
                 }).Get(),&token));
     }
 
+    void restoreView() {
+        if(!originalView) return;
+        const auto& v=*originalView;
+        if(SUCCEEDED(controller->SetBoundsAndZoomFactor(v.bounds,v.zoom))) originalView.reset();
+    }
+
     void toggle(HWND preview) {
         hidden=!hidden;
+        if(!hidden) restoreView();
         if(!hidden && navigation) navigation->clearPostplay();
         auto style=GetWindowLongW(window,GWL_EXSTYLE);
         SetWindowLongW(window,GWL_EXSTYLE,hidden ? style|transparent : style&~transparent);
@@ -218,6 +231,33 @@ struct WebPlayer {
         return text;
     }
 
+    // Scale the current video rectangle into the original client area. Keep
+    // the CSS viewport stable unless a high-DPI layout clips the player.
+    bool fitEpisode(const EpisodeFrame& frame,uint64_t revision) {
+        const auto [x,y,w,h]=frame;
+        if(!(x>=0 && x<=.5 && y>=0 && y<=.5 && w>=.5 && w<=1.5 && h>=.5 && h<=1.5)) return false;
+        RECT current{};
+        double zoom{};
+        if(FAILED(controller->get_Bounds(&current)) || FAILED(controller->get_ZoomFactor(&zoom))) return false;
+        const auto base=originalView.value_or(Viewport{current,zoom,revision});
+        const long width=base.bounds.right-base.bounds.left,height=base.bounds.bottom-base.bounds.top;
+        if(width<=0 || height<=0 || base.revision!=revision) return false;
+        const long cw=current.right-current.left,ch=current.bottom-current.top;
+        if(cw<=0 || ch<=0) return false;
+        const double sx=width/(w*cw),sy=height/(h*ch);
+        if(std::abs(sx/sy-1)>.01) return false;
+        const double scale=std::max(sx,sy);
+        const long left=base.bounds.left+std::lround(width*.5-(x+w/2)*cw*scale);
+        const long top=base.bounds.top+std::lround(height*.5-(y+h/2)*ch*scale);
+        const RECT next{left,top,std::max(base.bounds.right,left+std::lround(cw*scale)),
+                                 std::max(base.bounds.bottom,top+std::lround(ch*scale))};
+        if(std::abs(current.left-next.left)<=1 && std::abs(current.top-next.top)<=1 &&
+           std::abs(current.right-next.right)<=1 && std::abs(current.bottom-next.bottom)<=1) return false;
+        if(FAILED(controller->SetBoundsAndZoomFactor(next,zoom*scale))) return false;
+        originalView=base;
+        return true;
+    }
+
     void prepareSite() {
         if(!startup) return;
         using Stage=Startup::Stage;
@@ -231,6 +271,12 @@ struct WebPlayer {
         const auto now=GetTickCount64();
         const auto revision=navigation?navigation->playerRevision():0;
         const bool active=revision && (setup.needsInput || (!qrMuted && hidden));
+        if(setup.stage==Stage::frame) {
+            setup.stage=Stage::waiting;
+            if(active && setup.revision==revision && now-setup.sent<500 &&
+               (!fitEpisode(setup.frame,revision) || ++setup.adjustments>=3)) startup.reset();
+            return;
+        }
         if(setup.stage==Stage::done || setup.stage==Stage::unmute) {
             if(setup.stage==Stage::unmute && setup.site==PlaybackSite::prime && active &&
                setup.revision==revision && now-setup.sent<500) {
@@ -247,7 +293,8 @@ struct WebPlayer {
             return;
         }
         if(!active || setup.stage==Stage::pending || now-setup.sent<500) return;
-        const auto expr=L"("+target+L") && window.__vrcPlayback?.preparePlayer()";
+        const auto expr=L"("+target+L") && window.__vrcPlayback?.preparePlayer("+
+            (setup.needsInput?L"true":L"false")+L")";
         auto done=Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
             [weak=std::weak_ptr<Startup>(startup),route=navigation](HRESULT hr,LPCWSTR data)->HRESULT {
                 auto s=weak.lock();
@@ -256,6 +303,17 @@ struct WebPlayer {
                 if(FAILED(hr) || !data || route->playerRevision()!=s->revision) return S_OK;
                 const std::wstring_view reply(data);
                 if(reply==L"\"input\"" && s->site==PlaybackSite::abema) s->needsInput=true;
+                else if(reply==L"\"resume\"" && s->needsInput) s->stage=Stage::resume;
+                else if(s->site==PlaybackSite::abema && !s->needsInput && reply.starts_with(L"[\"frame\",")) {
+                    using namespace winrt::Windows::Data::Json;
+                    try {
+                        JsonArray a{nullptr};
+                        if(JsonArray::TryParse(data,a) && a.Size()==5) {
+                            s->frame={a.GetNumberAt(1),a.GetNumberAt(2),a.GetNumberAt(3),a.GetNumberAt(4)};
+                            s->stage=Stage::frame;
+                        }
+                    } catch(const winrt::hresult_error&) {}
+                }
                 else if(reply==L"\"unmute\"") s->stage=Stage::unmute;
                 else if(reply==L"\"done\"" || reply==L"\"fullscreen\"") s->stage=Stage::done;
                 return S_OK;
@@ -267,6 +325,7 @@ struct WebPlayer {
     }
 
     void sync(anchor::PlaybackTarget goal) {
+        if(originalView && (!navigation || navigation->playerRevision()!=originalView->revision)) restoreView();
         if(needsInteraction()) {feedback.reset();return;}
         if(direct && startup) prepareSite();
         if(!direct || goal.seconds<0) {releaseSync();return;}
@@ -404,6 +463,11 @@ struct WebPlayer {
         auto action=navigation->poll(now);
         if(startup && startup->needsInput) {
             if(navigation->signingIn()) startup.reset();
+            else if(startup->stage==Startup::Stage::resume && navigation->atPlayer()) {
+                startup->needsInput=false;
+                startup->stage=Startup::Stage::waiting;
+                action=Action::resume;
+            }
             else if(startup->stage==Startup::Stage::done || !navigation->atPlayer()) {
                 startup.reset();
                 action=Action::resume;

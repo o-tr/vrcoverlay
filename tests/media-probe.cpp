@@ -484,8 +484,79 @@ int surveyTrial(const fs::path& base) {
     if(!web.needsInteraction() || web.hidden || evaluate(web,L"presses")!=L"1") return 55;
     evaluate(web,L"document.querySelector('.com-onboarding-OnboardingModalDemographicSurvey__body').remove()");
     for(int i=0;i<50 && !web.hidden;++i) tick();
-    if(web.needsInteraction() || !web.hidden || web.startup || evaluate(web,L"presses")!=L"1") return 56;
-    std::wcout<<L"Verified one free play request, interactive survey and automatic return"<<std::endl;
+    if(web.needsInteraction() || !web.hidden || !web.startup || evaluate(web,L"presses")!=L"1") return 56;
+    // The player can be attached well after the survey has gone away.
+    for(int i=0;i<16;++i) tick();
+    if(evaluate(web,L"presses")!=L"1") return 57;
+    evaluate(web,LR"JS((()=>{
+        document.body.innerHTML='<div class="c-vod-EpisodePlayerContainer-screen"><div class="com-vod-VODScreen__player"></div></div>';
+        player.className="com-a-Video__video-element";
+        player.style.cssText="width:75vw;height:75vh";
+        document.querySelector('.com-vod-VODScreen__player').append(player);
+    })())JS");
+    for(int i=0;i<100 && web.startup;++i) tick();
+    if(web.startup || !web.originalView || web.needsInteraction() || !web.hidden) return 58;
+    std::wcout<<L"Verified one free play request, interactive survey and automatic fullscreen return"<<std::endl;
+    return 0;
+}
+
+// A change in scrollbar width can move the episode after the first zoom.
+// Verify the actual WebView viewport, including its offset inside the host.
+int abemaFullscreenTrial(const fs::path& base) {
+    WebPlayer web;
+    localTest::prepare(web,base);
+    ShowWindow(web.window,SW_HIDE);
+    Microsoft::WRL::ComPtr<ICoreWebView2_8> audio;
+    check_hresult(web.view.As(&audio));
+    check_hresult(audio->put_IsMuted(TRUE));
+    web.watchNavigation(std::make_shared<PlaybackNavigation>(localTest::page));
+    web.installPlayback(WebPlayer::pageCondition(localTest::page),PlaybackSite::abema);
+    check_hresult(web.view->Navigate(localTest::page));
+    const auto deadline=GetTickCount64()+6000;
+    while(!web.navigation->atPlayer() && GetTickCount64()<deadline) pump(40);
+    if(!web.navigation->atPlayer() || !web.startup) return 66;
+    RECT initial{},bounds{};
+    double zoom{},initialZoom{};
+    check_hresult(web.controller->get_Bounds(&initial));
+    check_hresult(web.controller->get_ZoomFactor(&initialZoom));
+    auto restored=[&] {
+        check_hresult(web.controller->get_Bounds(&bounds));
+        check_hresult(web.controller->get_ZoomFactor(&zoom));
+        return EqualRect(&initial,&bounds) && std::abs(initialZoom-zoom)<.001;
+    };
+    evaluate(web,LR"JS((()=>{
+        document.body.className="c-vod-EpisodePlayerContainer-screen";
+        const panel=document.createElement("div");
+        panel.className="com-vod-VODScreen__player";
+        document.body.append(panel);
+        panel.append(player);
+        player.className="com-a-Video__video-element";
+        player.style.cssText="position:absolute;left:5vw;top:12vh;width:75vw;height:75vh";
+    })())JS");
+    auto tick=[&] {web.sync({});pump(40);};
+    for(int i=0;i<100 && restored();++i) tick();
+    if(restored() || !web.startup) return 67;
+    evaluate(web,L"player.style.cssText='position:absolute;left:15vw;top:10vh;width:62.5vw;height:62.5vh'");
+    for(int i=0;i<100 && web.startup;++i) tick();
+    if(web.startup || restored() || std::abs(zoom/initialZoom-1.6)>.01) return 68;
+    const double w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+    if(std::abs(bounds.left+.15*w)>2 || std::abs(bounds.top+.10*h)>2 ||
+       std::abs(.625*w-initial.right)>2 || std::abs(.625*h-initial.bottom)>2) return 69;
+    web.toggle(nullptr);
+    if(!restored()) return 70;
+    web.toggle(nullptr);
+    for(int i=0;i<20;++i) tick();
+    if(!restored() || web.startup) return 71;
+    // A high-DPI layout can put the bottom of the episode outside the
+    // original viewport. Do not leave the next page partially out of view.
+    const auto revision=web.navigation->playerRevision();
+    if(web.fitEpisode({0,0,.25,.25},revision) || web.fitEpisode({0,0,.8,.5},revision) ||
+       !web.fitEpisode({.125,.375,.75,.75},revision) || restored() ||
+       bounds.bottom!=initial.bottom || std::abs(bounds.top+initial.bottom*.5)>1) return 72;
+    web.navigation->changed(L"https://qr.vrcoverlay.test/showcase.html",GetTickCount64());
+    tick();
+    if(!restored()) return 73;
+    std::wcout<<L"Verified ABEMA fit, layout correction, F2 and navigation at high DPI"<<std::endl;
     return 0;
 }
 
@@ -755,7 +826,10 @@ int wmain(int argc,wchar_t** argv) try {
     if(mode==Mode::Sync || mode==Mode::Login || mode==Mode::Shortcut || mode==Mode::Fullscreen) {
         if(live || show || audible) return 2;
         if(mode==Mode::Shortcut) return shortcutTrial(base.parent_path());
-        if(mode==Mode::Fullscreen) return fullscreenTrial(base.parent_path());
+        if(mode==Mode::Fullscreen) {
+            if(int result=fullscreenTrial(base.parent_path())) return result;
+            return abemaFullscreenTrial(base.parent_path());
+        }
         if(mode==Mode::Login) {
             if(int result=loginTrial(base.parent_path(),true)) return result;
             if(int result=loginTrial(base.parent_path(),false)) return result;

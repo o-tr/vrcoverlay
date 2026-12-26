@@ -395,7 +395,9 @@ test('Nico sets browser mode at document start and preserves all other preferenc
 });
 
 function abemaFixture() {
-  const p=fixture({url:'https://abema.tv/video/episode/12-34_s1_p5',site:'abema'});
+  const p=streamingFixture('abema');
+  p.box={left:80,top:90,width:960,height:540};
+  p.video.getBoundingClientRect=()=>p.box;
   p.ms.setActionHandler('play',null);
   p.videos.length=0;
   const visible={clientWidth:100,clientHeight:32,getClientRects:()=>[{}]};
@@ -411,7 +413,6 @@ function abemaFixture() {
   };
   p.document.querySelector=s=>{
     if(s==='.com-onboarding-OnboardingModalDemographicSurvey__body') return p.prompt;
-    if(s==='video') return p.videos[0];
     if(s==='[role="dialog"],[role="alertdialog"]') return p.dialog;
     assert.fail('Unexpected interaction with '+s);
   };
@@ -427,7 +428,8 @@ test('ABEMA prefers a registered play action and never retries an action or a bu
     assert.equal(p.api.preparePlayer(),'wait');
     assert.deepEqual(p.control,[action]);
     p.videos.push(p.video);
-    assert.equal(p.api.preparePlayer(),'done');
+    assert.deepEqual([...p.api.preparePlayer()],['frame',.0625,.125,.75,.75]);
+    assert.deepEqual(p.control,[action]);
   }
 });
 
@@ -463,8 +465,55 @@ test('ABEMA yields to the initial survey and never reads answers or resubmits',(
   assert.equal(p.api.preparePlayer(),'input');
   assert.equal(p.api.preparePlayer(),'input');
   p.prompt=null;
-  assert.equal(p.api.preparePlayer(),'done');
+  assert.equal(p.api.preparePlayer(true),'resume');
+  assert.equal(abemaFixture().api.preparePlayer(true),'resume');
+  assert.equal(p.api.preparePlayer(),'wait');
+  p.videos.push(p.video);
+  assert.deepEqual([...p.api.preparePlayer()],['frame',.0625,.125,.75,.75]);
   assert.deepEqual(p.control,['click']);
+});
+
+test('ABEMA measures the episode after layout changes without modifying playback',()=>{
+  const p=abemaFixture();
+  p.videos.push(p.video);
+  p.video.readyState=0;
+  assert.equal(p.api.preparePlayer(),'wait');
+  p.video.readyState=2;
+  p.video.paused=true;
+  assert.deepEqual([...p.api.preparePlayer()],['frame',.0625,.125,.75,.75]);
+  p.box={left:160,top:45,width:800,height:450};
+  assert.deepEqual([...p.api.preparePlayer()],['frame',.125,.0625,.625,.625]);
+  p.box={left:160,top:270,width:960,height:540};
+  assert.deepEqual([...p.api.preparePlayer()],['frame',.125,.375,.75,.75]);
+  p.document.fullscreenElement={};
+  assert.equal(p.api.preparePlayer(),'done');
+  assert.deepEqual(p.control,[]);
+  assert.deepEqual(p.writes,[]);
+  assert.deepEqual(p.rates,[]);
+});
+
+test('ABEMA does not fit mini players, obscured or ambiguous videos, or a different episode',()=>{
+  for(const change of [
+    p=>{p.video.closest=()=>null},
+    p=>{p.video.matches=()=>false},
+    p=>{p.video.checkVisibility=()=>false},
+    p=>{p.video.error={}},
+    p=>{p.video.ended=true},
+    p=>p.videos.push({...p.video}),
+    p=>{p.video.paused=true;p.videos.push({...p.video,paused:false,matches:()=>false})},
+    p=>{p.dialog={}},
+    p=>{p.box.left=-100},
+    p=>{p.box.top=500},
+    p=>{p.box.width=320;p.box.height=180},
+    p=>{p.box.width=NaN},
+    p=>{p.location.pathname='/video/episode/12-34_s1_p6'}
+  ]) {
+    const p=abemaFixture();
+    p.videos.push(p.video);
+    change(p);
+    assert.equal(p.api.preparePlayer(),'wait');
+    assert.deepEqual(p.control,[]);
+  }
 });
 
 function streamingFixture(site,options={}) {

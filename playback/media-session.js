@@ -138,6 +138,8 @@
     button.click();
     return "wait";
   }
+  const abemaPlayer=v=>v.matches("video.com-a-Video__video-element") &&
+    v.closest(".c-vod-EpisodePlayerContainer-screen .com-vod-VODScreen__player");
   // Only accept a single playing video inside the actual feature player,
   // or the exact video we paused when checking whether it can resume.
   // Trailers on the detail page, the mini-player and hidden preloads cannot
@@ -154,24 +156,42 @@
         return null;
       if(site==="prime") {
         if(!v.closest("#dv-web-player") || !v.closest(".atvwebplayersdk-video-surface")) return null;
-      } else if(!v.matches("video.com-a-Video__video-element") ||
-                !v.closest(".c-vod-EpisodePlayerContainer-screen .com-vod-VODScreen__player")) return null;
+      } else if(!abemaPlayer(v)) return null;
       content=v;
     }
     return content;
   }
-  let abemaRequested=false, abemaPrompt=false;
+  // A background WebView can reject ABEMA's fullscreen request. Report only
+  // the episode's rectangle so the host can fit it without changing the page.
+  function abemaFrame(elements) {
+    if(document.fullscreenElement) return "done";
+    const videos=[...elements].filter(v=>abemaPlayer(v) && visible(v));
+    const v=videos[0];
+    if(videos.length!==1 || v.error || v.ended || v.readyState<1 || playingAlongside(v)) return "wait";
+    const {left,top,width,height}=v.getBoundingClientRect();
+    const w=window.innerWidth,h=window.innerHeight;
+    // At high DPI the site's minimum player size can extend past the
+    // right or bottom edge. The host can grow the viewport on those sides.
+    if(!(w>0 && h>0 && width>=w/2 && height>=h/2 && left>=0 && top>=0 &&
+         left<=w/2 && top<=h/2)) return "wait";
+    return ["frame",left/w,top/h,width/w,height/h];
+  }
+  let abemaRequested=false;
   // Called only on the requested top-level watch/detail page. The host stops
   // polling on completion so later user choices are never toggled back.
-  function preparePlayer() {
+  function preparePlayer(checkingSurvey=false) {
     if(!onWatchPage()) return "wait";
     if(site==="abema") {
       // The first-play survey is a dialog on the episode page. Let the user
       // handle it, without inspecting any answers or submitting the form.
       const prompt=document.querySelector('.com-onboarding-OnboardingModalDemographicSurvey__body');
-      if(prompt && visible(prompt)) {abemaPrompt=true;return "input";}
-      if(abemaPrompt || document.querySelector('video')) return "done";
-      if(abemaRequested || document.querySelector('[role="dialog"],[role="alertdialog"]')) return "wait";
+      if(prompt && visible(prompt)) {abemaRequested=true;return "input";}
+      // The host owns the prompt window, even if the document was reloaded.
+      if(checkingSurvey) return "resume";
+      if(document.querySelector('[role="dialog"],[role="alertdialog"]')) return "wait";
+      const videos=document.querySelectorAll("video");
+      if(videos.length) return abemaFrame(videos);
+      if(abemaRequested) return "wait";
       // The sidebar and recommendations can say "free" even for a paid title.
       const free=document.querySelectorAll('.com-video-EpisodeTitleBlock .com-shared-viewing_type-ViewingTypeLabel__text--free');
       if(free.length!==1 || !visible(free[0]) || free[0].textContent.trim()!=="無料" || adVisible()) return "wait";

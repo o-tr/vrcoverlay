@@ -48,10 +48,12 @@ Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Messages]
 WelcomeLabel1=VRCOverlay のセットアップ
-WelcomeLabel2=VRChat のスクリーンに映像を重ねるためのアプリと、SteamVR 用の合成前入力アドオンをインストールします。%n%nSteamVR と VRCOverlay を終了してください。お使いの HMD ドライバーはそのまま使用します。%n%nWebView2 Runtime がない場合は、同梱の Microsoft 公式セットアップがインターネット経由でインストールします。
+WelcomeLabel2=VRCOverlay をインストールします。合成前の映像から QR を読み取るため、SteamVR に ReShade と専用アドオンも追加します。%n%nSteamVR と VRCOverlay を終了してください。VRChat のファイルや HMD ドライバーは変更しません。%n%nWebView2 Runtime がない場合は、同梱の Microsoft 公式セットアップがインターネット経由でインストールします。
 FinishedLabel=VRCOverlay のインストールが完了しました。%n%nSteamVR と VRChat を起動し、スタートメニューから VRCOverlay を開いてください。
 
 [Files]
+Source: "{#App}\MPL-2.0.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Tools}\ReShade-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\steamvr-path.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\openvr_api.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Tools}\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy
@@ -61,7 +63,6 @@ Source: "{#App}\OpenVR-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\WebView2-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\ZXing-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\ZXing-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Tools}\ReShade-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 ; The uninstaller checks ownership and content before removing shared files.
 Source: "{#Addon}"; DestDir: "{code:SteamBin}"; Flags: ignoreversion uninsneveruninstall
@@ -88,9 +89,11 @@ const
   CloseApps = 'SteamVR と VRCOverlay を終了してから、もう一度お試しください。';
   MissingSteam = 'SteamVR のインストール先を確認できません。SteamVR を一度起動して終了し、セットアップをやり直してください。';
   ForeignFile = '既存のファイルと競合するため、インストールを中止しました。上書きはしていません。';
+  MissingAgreement = 'インストールには VRCOverlay と ReShade の両方の利用規約への同意が必要です。';
 var
   BinDir: String;
-  Consent: TInputOptionWizardPage;
+  AppTerms, ReShadeTerms: TOutputMsgMemoWizardPage;
+  AcceptedApp, AcceptedReShade: Boolean;
 
 function SteamBin(Param: String): String;
 begin
@@ -220,39 +223,75 @@ begin
   Result := '';
 end;
 
-procedure InitializeWizard;
+function AddTerms(AfterID: Integer; const Title, Description, FileName: String): TOutputMsgMemoWizardPage;
 var
-  Text: String;
+  Terms: AnsiString;
 begin
-  ExtractTemporaryFile('steamvr-path.exe');
-  ExtractTemporaryFile('openvr_api.dll');
-  BinDir := LocateRuntime(ExpandConstant('{tmp}'));
-  Text := 'SteamVR の合成前映像から QR を読み取るため、次のフォルダーに ReShade と VRCOverlay アドオンを追加します。' + #13#10#13#10 + BinDir + #13#10 +
-          'dxgi.dll    ReShade.ini    VRCOverlay.addon64' + #13#10#13#10 +
-          'ReShade は同じフォルダーの SteamVR プロセスでも読み込まれます。アドオンは vrcompositor.exe だけで動作します。' +
-          'VRChat のファイルや HMD ドライバーは変更しません。';
-  if BinDir = '' then Text := MissingSteam;
-  Consent := CreateInputOptionPage(wpSelectDir, 'SteamVR への追加を確認',
-               '自動追跡にはこの入力が必要です。', Text, False, False);
-  Consent.Add('SteamVR に合成前入力を追加する（実験機能）');
-#ifdef Fixture
-  Consent.Values[0] := True;
-#endif
+  { Display the exact files that are installed with the application. }
+  ExtractTemporaryFile(FileName);
+  if not LoadStringFromFile(ExpandConstant('{tmp}\') + FileName, Terms) or (Terms = '') then
+    RaiseException('利用規約を読み込めませんでした。' + #13#10 + FileName);
+  Result := CreateOutputMsgMemoPage(AfterID, Title,
+    '内容を確認し、同意する場合は「同意する」を押してください。', Description, Terms);
+end;
+
+procedure InitializeWizard;
+begin
+  AppTerms := AddTerms(wpWelcome, 'VRCOverlay の利用規約（1/2）',
+    'Mozilla Public License 2.0' + #13#10 + 'ソースコード   https://github.com/o-tr/vrcoverlay/tree/v{#ProductVersion}',
+    'MPL-2.0.txt');
+  ReShadeTerms := AddTerms(AppTerms.ID, 'ReShade の利用規約（2/2）',
+    'SteamVR に追加する ReShade 6.9.1 には BSD 3-Clause ライセンスが適用されます。',
+    'ReShade-LICENSE.txt');
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = AppTerms.ID then AcceptedApp := False;
+  if CurPageID = ReShadeTerms.ID then AcceptedReShade := False;
+  if (CurPageID = AppTerms.ID) or (CurPageID = ReShadeTerms.ID) then
+    WizardForm.NextButton.Caption := '同意する(&A)';
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
-  if CurPageID = Consent.ID then begin
-    if BinDir = '' then begin
-      SuppressibleMsgBox(MissingSteam, mbError, MB_OK, IDOK);
-      Result := False;
-    end else if not Consent.Values[0] then begin
-      SuppressibleMsgBox('このアドオンがないと QR を検出できません。追加する場合はチェックを入れてください。',
-                         mbInformation, MB_OK, IDOK);
-      Result := False;
-    end;
+  if (CurPageID <> AppTerms.ID) and (CurPageID <> ReShadeTerms.ID) then exit;
+  { Inno simulates Next during silent installs. Only a real click grants consent. }
+  Result := not WizardSilent;
+#ifdef Fixture
+  if WizardSilent then begin
+    if WizardForm.NextButton.Caption <> '同意する(&A)' then RaiseException('Unexpected license button');
+    if CurPageID = AppTerms.ID then Result := ExpandConstant('{param:TestMPL|0}') = '1'
+    else Result := ExpandConstant('{param:TestReShade|0}') = '1';
   end;
+#endif
+  if not Result then begin
+    Log(MissingAgreement);
+    exit;
+  end;
+  if CurPageID = AppTerms.ID then begin
+    AcceptedApp := True;
+    exit;
+  end;
+  AcceptedReShade := True;
+  if BinDir = '' then begin
+    ExtractTemporaryFile('steamvr-path.exe');
+    ExtractTemporaryFile('openvr_api.dll');
+    BinDir := LocateRuntime(ExpandConstant('{tmp}'));
+  end;
+  Result := BinDir <> '';
+  if not Result then SuppressibleMsgBox(MissingSteam, mbError, MB_OK, IDOK);
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := MemoDirInfo + NewLine + NewLine +
+    'SteamVR に追加するファイル' + NewLine + Space + BinDir + NewLine +
+    Space + 'dxgi.dll    ReShade.ini    VRCOverlay.addon64' + NewLine + NewLine +
+    'ReShade は同じフォルダーのほかの SteamVR プロセスでも読み込まれます。' +
+    'VRCOverlay アドオンは vrcompositor.exe だけで動作します。';
 end;
 
 function OpenDirectory(Name: String; Access, Share: Cardinal; Security: Integer;
@@ -275,13 +314,15 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  Result := MissingAgreement;
+  if not AcceptedApp or not AcceptedReShade then exit;
   Result := MissingSteam;
 #ifdef Fixture
   { This build is never distributed. Both paths must resolve inside the test tree. }
   if (CompareText(BinDir, ExpandConstant('{src}\steamvr\bin\win64')) <> 0) or
      (CompareText(ExpandConstant('{app}'), ExpandConstant('{src}\viewer')) <> 0) then exit;
 #endif
-  if not Consent.Values[0] or (BinDir = '') or
+  if (BinDir = '') or
      (CompareText(BinDir, LocateRuntime(ExpandConstant('{tmp}'))) <> 0) then exit;
   Result := CloseApps;
   if not Stopped(ExpandConstant('{tmp}')) then exit;

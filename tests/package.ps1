@@ -11,6 +11,7 @@ $files['url-patterns.txt']=Join-Path $project 'url-patterns.txt'
 foreach($name in 'vrcoverlay.exe','openvr_api.dll'){
     $files[$name]=Join-Path $bin $name
 }
+$files['MPL-2.0.txt']=Join-Path $project 'LICENSE'
 # The Valve license applies to OpenVR. Do not present it as the app's license.
 $files['OpenVR-LICENSE.txt']=Join-Path $project 'vendor/LICENSE'
 $files['WebView2-LICENSE.txt']=Join-Path $project 'vendor/webview2/LICENSE.txt'

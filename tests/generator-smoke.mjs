@@ -25,6 +25,10 @@ try {
     if (!page.ok || !(await page.text()).includes('VRCOverlay')) throw Error('Missing frontend');
     if (!page.headers.get('content-security-policy')?.includes('media-src ' + process.argv[1] + '/;'))
       throw Error('Missing playback policy');
+    const license = await (await import('node:fs/promises')).readFile('/app/licenses/MPL-2.0.txt', 'utf8');
+    const webLicense = await fetch(base + '/MPL-2.0.txt');
+    if (!license.startsWith('Mozilla Public License Version 2.0') || !webLicense.ok || await webLicense.text() !== license)
+      throw Error('Missing or inconsistent MPL 2.0 license');
     const health = await fetch(base + '/api/healthz');
     if (!health.ok || !(await health.json()).ok) throw Error('API proxy failed');
     const config = await (await fetch(base + '/api/config')).json();

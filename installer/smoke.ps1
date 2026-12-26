@@ -35,12 +35,19 @@ if($LASTEXITCODE -or $probe -ne $bin){throw 'The OpenVR test path is not isolate
 if($LASTEXITCODE){throw 'Fixture compilation failed'}
 $setup=Join-Path $lab 'Fixture.exe'
 
-function Invoke-Fixture([string]$Step,[switch]$Conflict,[switch]$Remove) {
+function Invoke-Fixture([string]$Step,[switch]$Conflict,[switch]$Remove,
+                        [switch]$DeclineMPL,[switch]$DeclineReShade) {
     $app=if($Remove){Join-Path $viewer 'unins000.exe'}else{$setup}
     $log=Join-Path $lab "$Step.log"
-    $p=Start-Process -FilePath $app -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/LOG="'+$log+'"')) -WindowStyle Hidden -Wait -PassThru
+    $options=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/LOG="'+$log+'"'))
+    if(!$Remove -and !$DeclineMPL){$options+='/TestMPL=1'}
+    if(!$Remove -and !$DeclineReShade){$options+='/TestReShade=1'}
+    $p=Start-Process -FilePath $app -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
     $text=Get-Content -LiteralPath $log -Raw
-    if($Conflict) {
+    if($DeclineMPL -or $DeclineReShade) {
+        if(!$p.ExitCode -or !$text.Contains('両方の利用規約への同意が必要')){throw "Missing license check at $Step. See $log"}
+        if($text.Contains('steamvr-path.exe')){throw "SteamVR detection started without consent at $Step"}
+    } elseif($Conflict) {
         if(!$p.ExitCode -or !$text.Contains('既存のファイル')){throw "Expected a conflict at $Step. See $log"}
     } elseif($p.ExitCode){throw "Unexpected status $($p.ExitCode) at $Step. See $log"}
     Write-Host "$Step OK"
@@ -56,6 +63,7 @@ function Assert-Payload {
         Assert-Same "$viewer/$name" "$buildRoot/VRCOverlay/$name"
     }
     Assert-Same "$viewer/steamvr-path.exe" "$buildRoot/Release/steamvr-path.exe"
+    Assert-Same "$viewer/MPL-2.0.txt" "$project/LICENSE"
     Assert-Same "$viewer/ReShade-LICENSE.txt" "$cache/ReShade-LICENSE.txt"
     Assert-Same "$bin/ReShade.ini" "$PSScriptRoot/ReShade.ini"
     Assert-Same "$bin/dxgi.dll" "$cache/ReShade64.dll"
@@ -66,6 +74,12 @@ function Assert-Payload {
     Assert-Absent "$lab/steamvr/drivers"
 }
 
+Invoke-Fixture 'no-consent' -DeclineMPL -DeclineReShade
+Invoke-Fixture 'mpl-only' -DeclineReShade
+Invoke-Fixture 'reshade-only' -DeclineMPL
+foreach($item in "$bin/dxgi.dll","$bin/VRCOverlay.addon64","$bin/ReShade.ini",$viewer){
+    Assert-Absent $item
+}
 $foreign=Join-Path $lab 'foreign.txt'
 'Unrelated files must survive setup and removal.' | Set-Content -LiteralPath $foreign
 Copy-Item -LiteralPath $foreign -Destination "$bin/dxgi.dll"
@@ -81,8 +95,12 @@ foreach($item in "$bin/dxgi.dll","$bin/VRCOverlay.addon64","$bin/ReShade.ini","$
     Assert-Absent $item
 }
 Assert-Absent "$viewer/steamvr.ini"
+Assert-Absent "$viewer/MPL-2.0.txt"
+Assert-Absent "$viewer/ReShade-LICENSE.txt"
 Invoke-Fixture 'reinstall'
 Copy-Item -LiteralPath $foreign -Destination "$viewer/url-patterns.txt" -Force
+Invoke-Fixture 'update-without-consent' -DeclineMPL -DeclineReShade
+Assert-Payload
 Invoke-Fixture 'repair'
 Assert-Payload
 Assert-Same "$viewer/url-patterns.txt" $foreign
@@ -95,4 +113,4 @@ Assert-Same "$viewer/url-patterns.txt" $foreign
 Assert-Absent "$bin/dxgi.dll"
 Assert-Absent "$bin/ReShade.ini"
 foreach($file in 'vrserver.exe','vrcompositor.exe','vrpathreg.exe') {Assert-Same "$bin/$file" "$runtime/$file"}
-Write-Host 'Isolated setup, repair, conflict protection and removal passed.'
+Write-Host 'Isolated license checks, setup, repair, conflict protection and removal passed.'

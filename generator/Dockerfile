@@ -20,6 +20,7 @@ COPY generator/package.json generator/package-lock.json generator/
 RUN npm ci --prefix generator --omit=dev --ignore-scripts --no-audit --no-fund
 COPY --from=native /out/anchor-board ./
 COPY vendor/ZXing-LICENSE.txt vendor/ZXing-NOTICES.txt vendor/LICENSE licenses/
+COPY LICENSE licenses/MPL-2.0.txt
 COPY url-patterns.txt ./
 COPY generator/*.mjs generator/
 COPY generator/shared/ generator/shared/
@@ -40,6 +41,7 @@ FROM nginxinc/nginx-unprivileged:1.29-alpine AS web
 ENV API_UPSTREAM=127.0.0.1:3000
 COPY generator/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=web-build /app/dist/ /usr/share/nginx/html/
+COPY LICENSE /usr/share/nginx/html/MPL-2.0.txt
 
 FROM runtime AS test
 # Only the tests use an independent decoder to verify the native VP8 output.

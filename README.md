@@ -6,7 +6,7 @@ VRChat のワールドで QR 動画を流すと、各自の PC で作品ペー�
 
 Windows 11 x64 と SteamVR の D3D11 コンポジターを使います。HMD は普段使っているドライバーで接続してください。初回は SteamVR を一度起動して終了しておきます。
 
-1. SteamVR と VRCOverlay を終了し、`VRCOverlay-vX.Y.Z-windows-x64-setup.exe` を開きます。SteamVR の保存先と追加ファイルを確認し、「SteamVR に合成前入力を追加する」にチェックを入れて進めます。[WebView2 Runtime](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution) がないときは、同梱の Microsoft 公式ブートストラッパーがダウンロードして導入します。その場合はインターネット接続が必要です。
+1. SteamVR と VRCOverlay を終了し、`VRCOverlay-vX.Y.Z-windows-x64-setup.exe` を開きます。VRCOverlay と ReShade の利用規約をそれぞれ読み、同意する場合は各画面で「同意する」を押します。インストール先を確認して進むと、ReShade と入力アドオンも一緒にインストールされます。[WebView2 Runtime](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution) がないときは、同梱の Microsoft 公式ブートストラッパーがダウンロードして導入します。その場合はインターネット接続が必要です。
 2. SteamVR と VRChat を起動し、スタートメニューの VRCOverlay を開きます。
 3. 事前にログインする場合は、QR の待機画面で配信サービスを選びます。開いたウィンドウでログインし、F2 または × で閉じてください。ログイン中も QR を探し続け、ウィンドウを閉じた時点で検出している作品を開きます。
 4. VRChat の動画プレイヤーに、作成画面でコピーした **QR 動画の URL** を貼り付けます。16:9 のスクリーン全体を数秒間見てください。
@@ -166,4 +166,8 @@ cmake --build build/ci --config Release --target media-probe
 - **GHCR** には、`CMakeLists.txt` のバージョンと一致する `vX.Y.Z` タグを push したとき、または既定ブランチで手動実行時に `publish_generator` を選んだときに、テスト済みの両イメージを同じバージョンで送信します。通常のブランチへの push や PR では送信しません。
 - **Windows 版のリリース下書き**は、対応するタグの push、既定ブランチへの `releases/vX.Y.Z.md` の新規追加、または既定ブランチでの手動実行時に `draft` を選んだ場合に作成します。既存のリリースは上書きせず、自動公開もしません。
 
-OpenVR、WebView2、ZXing-C++ のライセンスと通知を同梱しています。セットアップには ReShade のライセンスも含まれます。
+## ライセンス
+
+VRCOverlay の独自コードには [Mozilla Public License 2.0](https://www.mozilla.org/en-US/MPL/2.0/) を適用しています。原文はリポジトリの `LICENSE` と Windows 版の `MPL-2.0.txt` にあります。[各バージョンのソースコード](https://github.com/o-tr/vrcoverlay/releases)は該当リリースの「Source code」から入手できます。
+
+同梱の第三者製ソフトウェアにはそれぞれのライセンスが適用されます。セットアップには [ReShade 6.9.1 の BSD 3-Clause ライセンス](https://github.com/crosire/reshade/blob/v6.9.1/LICENSE.md)を `ReShade-LICENSE.txt` として収録しています。OpenVR、WebView2、ZXing-C++ のライセンスと通知も同梱しています。

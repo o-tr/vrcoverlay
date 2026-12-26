@@ -1,5 +1,6 @@
 **
 !CMakeLists.txt
+!LICENSE
 !anchor.cpp
 !anchor.h
 !board.cpp

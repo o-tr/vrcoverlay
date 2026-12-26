@@ -42,7 +42,7 @@ cmake --build "$work/fixtures" --config Release --target driver_sweep
 {"name":"sweep","directory":"","alwaysActivate":false,"resourceOnly":false,"hmd_presence":["*.*"]}
 ~~~
 
-インストーラーの試験は、隔離済みの `runtime/bin/win64/` から SteamVR の配置確認用の実行ファイル 3 個だけを専用の空フォルダーにコピーします。テスト用セットアップはその一時配置にのみ書き込み、スタートメニュー、レジストリ、WebView2 を変更しません。競合、導入、更新、削除、変更済みファイルの保存まで検査します。
+インストーラーの試験は、隔離済みの `runtime/bin/win64/` から SteamVR の配置確認用の実行ファイル 3 個だけを専用の空フォルダーにコピーします。テスト用セットアップはその一時配置にのみ書き込み、スタートメニュー、レジストリ、WebView2 を変更しません。VRCOverlay と ReShade の両方の利用規約に同意したときだけ導入・更新できること、規約の原文と配布ファイルが一致すること、競合時の中止、削除、変更済みファイルの保存を検査します。配布版のサイレント実行では同意を代行できません。
 
 ~~~powershell
 pwsh -NoProfile -File installer/smoke.ps1 -Build build/ci

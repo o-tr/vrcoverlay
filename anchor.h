@@ -158,7 +158,7 @@ struct BoardVisibility {
     static constexpr uint64_t hideAfter=10000;
     uint64_t lastSeen{};
     void observe(uint64_t time,const std::string& page,const Observations& obs,bool knownCenter);
-    bool expired(uint64_t now) const {return now>=lastSeen && now-lastSeen>=hideAfter;}
+    bool expired(uint64_t now,uint64_t delay=hideAfter) const {return now>=lastSeen && now-lastSeen>=delay;}
 };
 // Estimate only the motion of a measured plane in standing space. Forecasts
 // go to the display, never back into the geometric fit or QR search.

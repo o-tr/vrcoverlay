@@ -1,12 +1,14 @@
 param([switch]$Interactive,[switch]$Evidence,[switch]$Showcase,[switch]$Record,[switch]$Direct,
       [switch]$Isolated,[switch]$Sweep,[switch]$Walk,[switch]$WalkFar,[switch]$Occlusion,[switch]$Bgra,[switch]$FullSize,[switch]$OffAxis,[switch]$MissingInput,
       [int]$ResizeWidth=0,[int]$ResizeHeight=0,[switch]$DynamicResolution,[switch]$ReuseTexture,[switch]$IgnoreRecommendation,
-      [switch]$RestartViewer,
+      [switch]$RestartViewer,[switch]$ViewerFirst,[switch]$CustomSettings,
       [ValidateRange(512,4096)][int]$EyeWidth=1536,[ValidateRange(512,4096)][int]$EyeHeight=1536,
       [string]$Build=(Join-Path $PSScriptRoot '../build'),[switch]$Hold,[switch]$SeekOnly,[ValidateRange(0,3600)][int]$PreviewSeconds=0)
 $Walk=$Walk -or $WalkFar
 $Direct=$Direct -or $Sweep -or $Occlusion -or $Walk -or $Hold -or (!$Interactive -and !$Showcase -and !$Record)
 if(!$Isolated){throw 'Run only with -Isolated and the private test runtime'}
+if($CustomSettings -and !$Occlusion){throw 'CustomSettings requires -Occlusion'}
+if($ViewerFirst -and (!$Direct -or $RestartViewer -or $MissingInput -or $Occlusion)){throw 'ViewerFirst requires a direct scene and one probe'}
 if($RestartViewer -and (!$Direct -or $MissingInput)){throw 'The viewer restart test needs the isolated direct scene and its input'}
 if($Occlusion -and ($Walk -or $Sweep -or $Hold -or $MissingInput -or $DynamicResolution)){throw 'Use -Occlusion by itself'}
 if($Sweep -and $Hold){throw 'Choose -Sweep or -Hold'}
@@ -145,6 +147,49 @@ try {
         $sceneArgs+=if($Occlusion){'--occlusion-test'}elseif($WalkFar){'--walk-far'}elseif($Walk){'--walk-test'}elseif($Sweep){'--sweep-test'}elseif($Hold){'--hold-test'}else{'--direct-test'}
         if($Evidence){$sceneArgs+=@('--evidence',('"{0}"' -f $root))}
     }
+    $testRules=Join-Path $root 'test-patterns.txt'
+    $page=if($Showcase){'showcase.html'}else{'index.html'}
+    "https://qr.overlaysync.test/$page" | Set-Content -LiteralPath $testRules -Encoding utf8NoBOM
+    # Always isolate preferences from the signed-in viewer, even for tests
+    # that run without --probe to keep the scene alive through a long gap.
+    $testSettings=Join-Path $root 'test-settings.ini'
+    $hide=10
+    $close=60
+    $lines=@('trackMs=16')
+    if($CustomSettings) {
+        $hide=3
+        $close=16
+        $lines=@('trackMs=27','maxFps=25','clockMs=1100','searchSeconds=2','idleMs=1800',
+                 "hideSeconds=$hide","closeSeconds=$close")
+        $sceneArgs+=@('--expect-timeouts',"$hide","$close")
+    }
+    $lines | Set-Content -LiteralPath $testSettings -Encoding utf8NoBOM
+    $playerArgs=@('--qr-patterns',('"{0}"' -f $testRules),'--settings-file',('"{0}"' -f $testSettings))
+    if($Interactive -or $Occlusion) {
+        $playerArgs+=@('--no-preview','--exit-with-scene')
+    } else {
+        $playerArgs+='--probe'
+        if($SeekOnly){$playerArgs+=@('--seek-only','--content-seconds','66')}
+    }
+    function Start-TestViewer {
+        Start-Process "$bin/overlaysync.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/anchor.log" -RedirectStandardError "$root/anchor-err.log"
+    }
+    if($ViewerFirst) {
+        $player=Start-TestViewer
+        $deadline=[datetime]::Now.AddSeconds(6)
+        while(!(Select-String -LiteralPath "$root/anchor.log" -SimpleMatch -Pattern 'Source: waiting for SteamVR startup' -Quiet)){
+            if($player.HasExited -or [datetime]::Now -gt $deadline){throw 'Viewer failed to enter standby'}
+            Start-Sleep -Milliseconds 100
+        }
+        # Cover a second startup check. Only the scene may start the private runtime.
+        for($i=0;$i -lt 15;++$i){
+            if($player.HasExited -or (Get-Process vrserver,vrmonitor,vrcompositor,vrstartup -ErrorAction SilentlyContinue)){
+                throw 'Viewer started SteamVR or failed to stay in standby'
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        Write-Host 'Viewer stayed in standby without launching SteamVR.'
+    }
     $scene=Start-Process $sceneExe -ArgumentList $sceneArgs -WindowStyle Hidden -PassThru -RedirectStandardError "$root/scene-error.txt" -RedirectStandardOutput "$root/scene.log"
     $deadline=[datetime]::Now.AddSeconds(40)
 
@@ -161,16 +206,6 @@ try {
         foreach($proc in $runtimeProcesses) {
             if($proc.Path -ne (Join-Path $vr "bin/win64/$($proc.Name).exe")){throw 'Unexpected active runtime'}
         }
-    }
-    $testRules=Join-Path $root 'test-patterns.txt'
-    $page=if($Showcase){'showcase.html'}else{'index.html'}
-    "https://qr.overlaysync.test/$page" | Set-Content -LiteralPath $testRules -Encoding utf8NoBOM
-    $playerArgs=@('--qr-patterns',('"{0}"' -f $testRules))
-    if($Interactive -or $Occlusion) {
-        $playerArgs+=@('--no-preview','--exit-with-scene')
-    } else {
-        $playerArgs+='--probe'
-        if($SeekOnly){$playerArgs+=@('--seek-only','--content-seconds','66')}
     }
     $startupLog=''
     if($RestartViewer) {
@@ -189,7 +224,7 @@ try {
         $startupLog=Get-Content -LiteralPath "$root/first.log" -Raw
         Write-Host 'Stopped the first test viewer during active GPU input.'
     }
-    $player=Start-Process "$bin/overlaysync.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/anchor.log" -RedirectStandardError "$root/anchor-err.log"
+    if(!$ViewerFirst){$player=Start-TestViewer}
     if($Interactive) {
         Write-Host 'Arrows: move, Q/E: turn, W/S: depth, H: hide, C: 4/3/1 QR codes, Esc: exit'
         $deadline=[datetime]::Now.AddSeconds($PreviewSeconds+5)
@@ -285,16 +320,19 @@ try {
             throw 'The test did not use the requested off-axis projection'
         }
         if($Occlusion) {
+            if($CustomSettings -and $log -match 'Source: scene input lost'){
+                throw 'A configured idle interval was mistaken for a scene input loss'
+            }
             $hides=[regex]::Matches($log,'Player: hidden missing_ms=(\d+)')
             if($hides.Count -ne 2 -or !($log -match '(?s)QR missing, muted.*QR recovered, audio restored.*QR missing, muted.*Closing idle player missing_ms=(\d+)') -or
-               [int]$Matches[1] -lt 60000 -or [int]$Matches[1] -gt 60500) {
-                throw 'Expected two mutes, one recovery and one close at 60s without reopening'
+               [int]$Matches[1] -lt 1000*$close -or [int]$Matches[1] -gt 1000*$close+500) {
+                throw "Expected two mutes, one recovery and one close at ${close}s without reopening"
             }
-            foreach($hide in $hides){
-                $ms=[int]$hide.Groups[1].Value
-                if($ms -lt 10000 -or $ms -gt 10250){throw "Unexpected mute after $ms ms"}
+            foreach($event in $hides){
+                $ms=[int]$event.Groups[1].Value
+                if($ms -lt 1000*$hide -or $ms -gt 1000*$hide+250){throw "Unexpected mute after $ms ms"}
             }
-            Write-Host 'Verified hide, mute, recovery and expiry of a single player.'
+            Write-Host "Verified hide and mute at ${hide}s, recovery and expiry at ${close}s."
         } elseif($Walk) {
             if($log -match '(?s)Opening QR player.*Anchor hidden' -or
                !(Select-String -Path "$root/scene.log" -Pattern '^Walk missing=0$' -Quiet)) {

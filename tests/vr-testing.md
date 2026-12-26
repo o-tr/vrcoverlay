@@ -6,8 +6,10 @@ Windows x64 の開発環境専用です。視聴アプリと SteamVR 入力は�
 
 `anchor-scene` は左右に QR スクリーンを描いて SteamVR に提出します。自動試験中はデスクトップウィンドウを作りません。視聴アプリが開けるのは試験用のローカルページだけです。ページの前に許可外の URL を提示し、許可したページが 1 回だけ開くことも確認します。
 
+- `-ViewerFirst` を `-Direct` と組み合わせると、ビューアが SteamVR を勝手に起動せず待機し、後から起動した隔離シーンに接続して同期できることを確認します。
 - `-Direct` ではスクリーンの移動、角の遮蔽、2 秒間の消失、復帰を順に試し、短い遮蔽で再生が途切れないことを確認します。
 - `-Occlusion` はすべての QR を 12 秒間隠し、10 秒後の非表示とミュート、同じページでの復帰を検証します。再び隠し、最後の QR から 60 秒でページが閉じることを確認します。
+- `-Occlusion -CustomSettings` はテスト専用ファイルで追跡間隔 27 ms、最大 25 fps、中央 QR 1100 ms、非表示・消音 3 秒、ページ終了 16 秒を指定します。再探索開始から 2 秒で 1800 ms 間隔の待機に移り、入力断と誤認せずに復帰できるかも調べます。実際の表示状態とビューアのイベント両方で時刻を照合します。どの試験でも普段の `settings.ini` は参照しません。
 - `-Walk` では HMD の位置を固定し、ゲーム内の横移動、前後移動、旋回、反転、停止を再現します。定速で横移動中の `display_ms` は最終映像の左右の縁のずれを移動速度からミリ秒に換算した概算値です。正なら遅れ、負なら先行です。`display_abs_ms` はその絶対値です。`pose_ms` は最新のシーン座標と SteamVR に設定された位置を比較するため、最終映像とは異なる値になります。
 - `-Hold` では、四隅のうち 1 個だけが見える区間、時刻の入った中央だけが見える区間、全体の復帰、再び角 1 個という順に試します。復帰時にシークします。
 - `-Sweep` では仮想 HMD が 90 Hz で動作します。10 秒間で左右への回転、速い往復、横を向いて戻る動きと、うなずき約 10 度、首の傾き約 6 度、左右各 12 cm・上下各 4 cm・前後各 7 cm の移動を組み合わせます。最速の 4 秒間は中央と角 3 個を隠します。
@@ -52,7 +54,9 @@ pwsh -NoProfile -File installer/smoke.ps1 -Build build/ci
 
 ~~~powershell
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Walk -FullSize -EyeWidth 2116 -EyeHeight 2116
+pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Direct -ViewerFirst
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Occlusion -FullSize
+pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Occlusion -CustomSettings
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Sweep -SeekOnly -OffAxis -FullSize -EyeWidth 2096 -EyeHeight 2424
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Direct -SeekOnly -EyeWidth 1304 -EyeHeight 1520 -ResizeWidth 2144 -ResizeHeight 2320 -FullSize
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Hold -SeekOnly -EyeWidth 1728 -EyeHeight 1856 -Bgra

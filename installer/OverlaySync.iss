@@ -31,6 +31,7 @@ Compression=lzma2
 SolidCompression=yes
 OutputDir={#Dist}
 #ifdef Fixture
+#define ShortcutDir "{app}"
 AppId=OverlaySync.Test
 DefaultDirName={src}\viewer
 UninstallFilesDir={app}
@@ -39,6 +40,7 @@ UsePreviousAppDir=no
 UsePreviousLanguage=no
 OutputBaseFilename=Fixture
 #else
+#define ShortcutDir "{autoprograms}"
 ; Retain the installed product identity for upgrades.
 AppId=ootr.VRCOverlay
 DefaultDirName={autopf}\OverlaySync
@@ -51,7 +53,7 @@ Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 [Messages]
 WelcomeLabel1=OverlaySync のセットアップ
 WelcomeLabel2=OverlaySync をインストールします。合成前の映像から QR を読み取るため、SteamVR に ReShade と専用アドオンも追加します。%n%nSteamVR と OverlaySync を終了してください。VRChat のファイルや HMD ドライバーは変更しません。%n%nWebView2 Runtime がない場合は、同梱の Microsoft 公式セットアップがインターネット経由でインストールします。
-FinishedLabel=OverlaySync のインストールが完了しました。%n%nSteamVR と VRChat を起動し、スタートメニューから OverlaySync を開いてください。
+FinishedLabel=OverlaySync のインストールが完了しました。%n%nスタートメニューの「OverlaySync ログインと設定」は SteamVR を起動せずに使えます。視聴するときは「OverlaySync」を開き、SteamVR と VRChat を起動してください。
 
 [Files]
 Source: "{#App}\MPL-2.0.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -84,10 +86,11 @@ Filename: "{app}\steamvr.ini"; Section: "Installed"; Key: "ReShade.ini"; String:
 [InstallDelete]
 Type: files; Name: "{autoprograms}\VRCOverlay.lnk"; Check: PreviousViewer
 Type: files; Name: "{app}\vrcoverlay.exe"; Check: PreviousViewer
+#endif
 
 [Icons]
-Name: "{autoprograms}\OverlaySync"; Filename: "{app}\overlaysync.exe"; WorkingDir: "{app}"
-#endif
+Name: "{#ShortcutDir}\OverlaySync"; Filename: "{app}\overlaysync.exe"; WorkingDir: "{app}"
+Name: "{#ShortcutDir}\OverlaySync ログインと設定"; Filename: "{app}\overlaysync.exe"; Parameters: "--settings"; WorkingDir: "{app}"
 
 [Code]
 const

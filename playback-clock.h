@@ -31,27 +31,41 @@ class PlaybackClock {
 public:
     int second=-1;
 
-    void read(int value,uint64_t time) {
+    // After a seek, a single integer timestamp has up to a second of
+    // uncertainty. Catch the next tick before the center is covered again.
+    // A missing center must not cause continuous full-frame QR scans.
+    bool pollDue(uint64_t now,uint64_t lastPoll,unsigned interval=900,unsigned afterSeek=120) const {
+        const auto rapid=std::min(interval,afterSeek);
+        const bool settling=second>=0 && motion==Motion::sample && now>=observed &&
+                            now-observed<=std::max(350u,rapid+150) && now-firstSeen<1500;
+        const auto delay=settling ? rapid : interval;
+        return !lastPoll || (now>=lastPoll && now-lastPoll>=delay);
+    }
+
+    void read(int value,uint64_t time,unsigned interval=900) {
         if(value<0 || (second>=0 && time<=observed)) return;
         const auto gap=time-observed;
+        // A deliberately slow poll is not an occlusion. Allow time for
+        // one more tracking frame and jitter, but never synthesize reads.
+        const auto regularGap=std::max(2000u,interval+1000u);
         const int step=value-second;
         // A single glimpse after an occlusion can still agree with a
         // running clock. Preserve its subsecond phase in that case.
         const auto predictedEdge=edgeMs+step*1000.;
-        if(motion==Motion::running && gap>2000 && gap<=20000 && step>0 &&
+        if(motion==Motion::running && gap>regularGap && gap<=20000 && step>0 &&
            time>=predictedEdge && time<predictedEdge+1000) {
             edgeMs=predictedEdge;
             repeats=0;
             firstSeen=time;
             discontinuity=false;
-        } else if(second>=0 && step==0 && gap<=2000) {
+        } else if(second>=0 && step==0 && gap<=regularGap) {
             ++repeats;
             // A QR normally lasts one second. Require three distinct
             // captures spanning that tick plus a quarter-second of jitter.
             // Wall time without another observation cannot signal a pause.
             if(repeats>=2 && time-firstSeen>=1250) motion=Motion::paused;
         } else {
-            const bool regular=second>=0 && step>0 && step<=3 && gap<=2000 &&
+            const bool regular=second>=0 && step>0 && gap<=regularGap &&
                 gap>=uint64_t(step-1)*1000 && gap<=uint64_t(step+1)*1000;
             discontinuity=second<0 || (!regular && step!=0 && gap<=20000 && motion==Motion::running);
             if(regular) {

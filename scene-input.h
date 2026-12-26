@@ -44,10 +44,10 @@ struct RenderDemand {
 // an already visible anchor, and only for the current scene and live sender.
 // The caller resets immediately on a change of scene or an explicit rescan.
 enum class InputState { waiting, live, holding, lost };
-constexpr InputState inputState(Millis now,Millis last,bool attached,bool shown) {
+constexpr InputState inputState(Millis now,Millis last,bool attached,bool shown,Millis hold=holdLimit) {
     if(!last) return InputState::waiting;
     if(recent(now,last,timeout)) return InputState::live;
-    if(attached && shown && recent(now,last,holdLimit)) return InputState::holding;
+    if(attached && shown && recent(now,last,hold)) return InputState::holding;
     return InputState::lost;
 }
 }

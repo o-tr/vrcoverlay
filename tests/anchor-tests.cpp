@@ -244,6 +244,29 @@ void playbackClock() {
     require(sparse.target(3700).motion==Motion::paused,"Sparse polls failed to detect a pause");
     sparse.read(12,4600);
     require(sparse.target(4600).motion==Motion::running,"Sparse polls failed to detect a resume");
+    require(!sparse.pollDue(5400,4600) && sparse.pollDue(5500,4600),"Steady tracking polled too often");
+    sparse.read(44,5500);
+    require(!sparse.pollDue(5550,5500) && sparse.pollDue(5620,5500),"Missed the first tick after a jump");
+    auto occluded=sparse;
+    require(!occluded.pollDue(6030,5620) && occluded.pollDue(6520,5620),"Lost center kept fast polling");
+    sparse.read(45,5620);
+    require(sparse.target(5630,true).motion==Motion::running && !sparse.pollDue(5740,5620),
+            "Did not resume sparse polls after a seek");
+    PlaybackClock slow;
+    slow.read(10,1000,3500);
+    require(!slow.pollDue(1249,1000,3500,250) && slow.pollDue(1250,1000,3500,250),
+            "Seek polling ignored its custom interval");
+    require(slow.pollDue(1800,1000,3500,800) && !slow.pollDue(2600,1800,3500,800),
+            "A long seek poll was skipped or kept scanning an occluded clock");
+    slow.read(14,4550,3500);
+    require(slow.target(4550).motion==Motion::running && !slow.pollDue(8049,4550,3500) &&
+            slow.pollDue(8050,4550,3500),"Long custom clock interval broke tracking");
+    slow.read(14,8100,3500);
+    require(slow.target(8100).motion!=Motion::paused,"One slow sample caused a pause");
+    slow.read(14,11700,3500);
+    require(slow.target(11700).motion==Motion::paused,"Slow polls failed to detect pause");
+    slow.read(18,15250,3500);
+    require(slow.target(15250).motion==Motion::running,"Slow polls failed to resume playback");
 
     PlaybackClock stopped;
     stopped.read(11,1900);
@@ -597,6 +620,8 @@ void inputInterruptions() {
     require(inputState(start+4000,start,true,false)==InputState::lost,"showed a stale candidate");
     require(inputState(start+holdLimit,start,true,true)==InputState::holding,"hold ended too soon");
     require(inputState(start+holdLimit+1,start,true,true)==InputState::lost,"stale anchor never expired");
+    require(inputState(start+holdLimit+1,start,true,true,20000)==InputState::holding &&
+            inputState(start+3001,start,true,true,3000)==InputState::lost,"custom hold ignored");
     require(!recent(start,start+1,timeout),"future sample treated as current");
 }
 
@@ -734,6 +759,8 @@ void continuousTracking() {
         return obs;
     };
     BoardVisibility visibility{1000};
+    require(!visibility.expired(3999,3000) && visibility.expired(4000,3000) &&
+            !visibility.expired(12000,12000),"Custom marker lifetime ignored");
     require(!visibility.expired(10999),"short occlusion lost the anchor");
     require(visibility.expired(11000),"missing QR did not expire without new frames");
     visibility.observe(10000,page,capture(head(0),world,0,true),false);

@@ -12,6 +12,8 @@ struct Preview {
     struct Button { HWND hwnd; const LoginService* service; };
     std::vector<Button> buttons;
     const LoginService* requested=nullptr;
+    HWND settingsButton{};
+    bool settingsRequested=false;
     bool visible() const {return IsWindowVisible(wnd) && !IsIconic(wnd);}
 
     static void text(HDC dc,RECT rect,const wchar_t* label,int size,COLORREF color,int weight=FW_NORMAL,
@@ -80,6 +82,7 @@ struct Preview {
             MoveWindow(b.hwnd,x,r.bottom/2+28,156,50,TRUE);
             x+=168;
         }
+        if(settingsButton) MoveWindow(settingsButton,(r.right-160)/2,r.bottom/2+156,160,42,TRUE);
     }
 
     static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
@@ -88,11 +91,12 @@ struct Preview {
         if(msg==WM_SIZE && wp!=SIZE_MINIMIZED) self->layout();
         if(msg==WM_COMMAND && HIWORD(wp)==BN_CLICKED && self->offerLogin && !self->waiting.empty()) {
             for(auto& b:self->buttons) if(b.hwnd==reinterpret_cast<HWND>(lp)) self->requested=b.service;
+            if(lp && self->settingsButton==reinterpret_cast<HWND>(lp)) self->settingsRequested=true;
             return 0;
         }
         if(msg==WM_DRAWITEM) {
             auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-            for(auto& b:self->buttons) if(item.hwndItem==b.hwnd) {
+            if(item.CtlType==ODT_BUTTON) {
                 auto dc=item.hDC;
                 SetDCBrushColor(dc,item.itemState&ODS_SELECTED ? RGB(30,88,88) : RGB(27,45,59));
                 FillRect(dc,&item.rcItem,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -100,7 +104,9 @@ struct Preview {
                     SetDCBrushColor(dc,RGB(99,238,215));
                     FrameRect(dc,&item.rcItem,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
                 }
-                text(dc,item.rcItem,b.service->label,18,RGB(239,247,249),FW_SEMIBOLD);
+                wchar_t label[64]{};
+                GetWindowTextW(item.hwndItem,label,int(std::size(label)));
+                text(dc,item.rcItem,label,18,RGB(239,247,249),FW_SEMIBOLD);
                 return TRUE;
             }
         }
@@ -142,12 +148,22 @@ struct Preview {
             if(!button) winrt::throw_last_error();
             buttons.push_back({button,&service});
         }
+        if(policy) {
+            settingsButton=CreateWindowExW(0,L"BUTTON",L"設定   F3",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
+                0,0,0,0,wnd,reinterpret_cast<HMENU>(150),wc.hInstance,nullptr);
+            if(!settingsButton) winrt::throw_last_error();
+        }
         layout();
     }
 
     bool key(const MSG& msg) {
-        if(!offerLogin || waiting.empty() || buttons.empty() || msg.message!=WM_KEYDOWN ||
-           (msg.hwnd!=wnd && !IsChild(wnd,msg.hwnd))) return false;
+        if(!settingsButton || msg.message!=WM_KEYDOWN || (msg.hwnd!=wnd && !IsChild(wnd,msg.hwnd)))
+            return false;
+        if(msg.wParam==VK_F3) {
+            if(!(msg.lParam&(1<<30))) settingsRequested=true;
+            return true;
+        }
+        if(!offerLogin || waiting.empty()) return false;
         if(msg.wParam==VK_TAB) {
             SetFocus(GetNextDlgTabItem(wnd,msg.hwnd==wnd?nullptr:msg.hwnd,GetKeyState(VK_SHIFT)<0));
             return true;
@@ -167,6 +183,7 @@ struct Preview {
         if(!show) requested=nullptr;
         if(!show && IsChild(wnd,GetFocus())) SetFocus(wnd);
         for(auto& b:buttons) ShowWindow(b.hwnd,show?SW_SHOWNA:SW_HIDE);
+        if(settingsButton) ShowWindow(settingsButton,show?SW_SHOWNA:SW_HIDE);
         InvalidateRect(wnd,nullptr,FALSE);
     }
     ~Preview(){if(IsWindow(wnd)) DestroyWindow(wnd);}

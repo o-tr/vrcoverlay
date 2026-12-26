@@ -559,6 +559,7 @@ struct Validation {
     ULONGLONG movedAt=0,trackedAfter=0;
     std::string colors;
     int phase=0;
+    int hideMs=10000,closeMs=60000;
     bool saved=false,savedMask=false;
     Surface centers;
     ULONGLONG lastColorAt=0,nextColorAt=0;
@@ -643,8 +644,8 @@ struct Validation {
             const auto elapsed=now-firstLock;
             if(shown!=(phase%2==0)) {
                 std::cout<<"Conceal shown="<<shown<<" elapsed_ms="<<elapsed<<std::endl;
-                const int earliest[]={10700,13000,26700};
-                const int latest[]={11300,15800,27300};
+                const int earliest[]={700+hideMs,13000,16700+hideMs};
+                const int latest[]={1300+hideMs,15800,17300+hideMs};
                 if(phase>=3 || elapsed<earliest[phase] || elapsed>latest[phase])
                     throw std::runtime_error("Unexpected overlay visibility");
                 ++phase;
@@ -770,6 +771,12 @@ int wmain(int argc,wchar_t** argv) try {
         else if(a==L"--walk-test") test=direct=walk=true;
         else if(a==L"--walk-far") test=direct=walk=distant=true;
         else if(a==L"--occlusion-test") test=direct=occlusion=true;
+        else if(a==L"--expect-timeouts" && i+2<argc) {
+            const int hide=std::stoi(argv[++i]),close=std::stoi(argv[++i]);
+            if(hide<1 || hide>10 || close<14 || close>60) return 2;
+            validation.hideMs=hide*1000;
+            validation.closeMs=close*1000;
+        }
         else if(a==L"--showcase") test=showcase=true;
         else if(a==L"--seconds" && i+1<argc) duration=std::stoi(argv[++i]);
         else if(a==L"--record" && i+1<argc) recording=argv[++i];
@@ -847,7 +854,7 @@ int wmain(int argc,wchar_t** argv) try {
         comparison.update(app,now-start);
         if(test && now-start>700) {
             validation.measure(app,now);
-            if((validation.firstLock && now-validation.firstLock>(occlusion?79500:showcase?10800:12300)) ||
+            if((validation.firstLock && now-validation.firstLock>(occlusion?19500+validation.closeMs:showcase?10800:12300)) ||
                now-start>(occlusion?90000:21000)) break;
         }
     }

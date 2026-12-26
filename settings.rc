@@ -1,0 +1,83 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "settings-ids.h"
+
+#define NUMBER ES_RIGHT | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
+#define CHECK BS_AUTOCHECKBOX | WS_TABSTOP
+
+IDD_SETTINGS DIALOGEX 0, 0, 450, 329
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "OverlaySync   |   ログインと設定"
+FONT 9, "Yu Gothic UI"
+BEGIN
+    LTEXT "配信サービスにログイン", IDC_LOGIN_LABEL, 14, 10, 420, 12
+    PUSHBUTTON "Netflix",       IDC_LOGIN_FIRST, 14,  26, 80, 19
+    PUSHBUTTON "Prime Video",   211,             100, 26, 80, 19
+    PUSHBUTTON "Amazon.co.jp",  212,             186, 26, 80, 19
+    PUSHBUTTON "ABEMA",         213,             272, 26, 80, 19
+    PUSHBUTTON "ニコニコ動画",   IDC_LOGIN_LAST,  358, 26, 78, 19
+
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 14, 54, 422, 1
+    LTEXT "追跡と再生", IDC_TIMEOUT_LABEL, 14, 63, 74, 12
+    LTEXT "時間は四隅と中央の QR がすべて見えなくなった時点から数えます。", -1, 91, 63, 345, 12
+    LTEXT "四隅の追跡間隔", -1, 14, 82, 131, 11
+    EDITTEXT IDC_TRACK, 14, 95, 54, 15, NUMBER
+    LTEXT "ms", -1, 73, 97, 70, 11
+    LTEXT "非表示・消音まで", -1, 158, 82, 132, 11
+    EDITTEXT IDC_HIDE, 158, 95, 54, 15, NUMBER
+    LTEXT "秒", -1, 217, 97, 70, 11
+    LTEXT "再生ページを閉じるまで", -1, 302, 82, 134, 11
+    EDITTEXT IDC_CLOSE_PAGE, 302, 95, 54, 15, NUMBER
+    LTEXT "秒  (0 で保持)", -1, 361, 97, 75, 11
+    PUSHBUTTON "▼  詳細設定", IDC_DETAILS, 14, 121, 80, 17
+    LTEXT "追跡の上限・時刻の読み取り・探索と待機・位置補正", -1, 101, 124, 335, 12
+
+    LTEXT "最大追跡フレームレート", -1, 14, 148, 132, 11
+    EDITTEXT IDC_FPS, 14, 160, 54, 15, NUMBER
+    LTEXT "fps  (0 で無制限)", -1, 73, 162, 80, 11
+    LTEXT "中央 QR の読み取り間隔", -1, 158, 148, 132, 11
+    EDITTEXT IDC_CLOCK, 158, 160, 54, 15, NUMBER
+    LTEXT "ms", -1, 217, 162, 70, 11
+    LTEXT "シーク直後の読み取り間隔", -1, 302, 148, 134, 11
+    EDITTEXT IDC_SEEK_CLOCK, 302, 160, 54, 15, NUMBER
+    LTEXT "ms", -1, 361, 162, 75, 11
+
+    LTEXT "移動中の追跡間隔", -1, 14, 181, 132, 11
+    EDITTEXT IDC_MOVING, 14, 193, 54, 15, NUMBER
+    LTEXT "ms  (0 で最短)", -1, 73, 195, 80, 11
+    LTEXT "移動後も高速追跡する時間", -1, 158, 181, 132, 11
+    EDITTEXT IDC_BOOST, 158, 193, 54, 15, NUMBER
+    LTEXT "ms  (0 で無効)", -1, 217, 195, 75, 11
+    LTEXT "頭の動きや遮蔽時の追跡間隔", -1, 302, 181, 134, 11
+    EDITTEXT IDC_UNSTABLE, 302, 193, 54, 15, NUMBER
+    LTEXT "ms", -1, 361, 195, 75, 11
+
+    LTEXT "探索中の読み取り間隔", -1, 14, 214, 132, 11
+    EDITTEXT IDC_SEARCH, 14, 226, 54, 15, NUMBER
+    LTEXT "ms", -1, 73, 228, 80, 11
+    LTEXT "探索から待機に移るまで", -1, 158, 214, 132, 11
+    EDITTEXT IDC_SEARCH_SECONDS, 158, 226, 54, 15, NUMBER
+    LTEXT "秒  (0 で探索継続)", -1, 217, 228, 82, 11
+    LTEXT "待機中の読み取り間隔", -1, 302, 214, 134, 11
+    EDITTEXT IDC_IDLE, 302, 226, 54, 15, NUMBER
+    LTEXT "ms", -1, 361, 228, 75, 11
+
+    LTEXT "候補を再確認する間隔", -1, 14, 247, 132, 11
+    EDITTEXT IDC_CONFIRM, 14, 259, 54, 15, NUMBER
+    LTEXT "ms", -1, 73, 261, 80, 11
+    LTEXT "初回同期中の読み取り間隔", -1, 158, 247, 132, 11
+    EDITTEXT IDC_ACQUIRE, 158, 259, 54, 15, NUMBER
+    LTEXT "ms", -1, 217, 261, 75, 11
+    LTEXT "スクリーン幅の目安", -1, 302, 247, 134, 11
+    EDITTEXT IDC_WIDTH_CM, 302, 259, 54, 15, NUMBER
+    LTEXT "cm  (0 で自動)", -1, 361, 261, 75, 11
+
+    CONTROL "移動を予測して位置を補正", IDC_PREDICT, "Button", CHECK, 14, 281, 138, 13
+    CONTROL "最初の位置に固定", IDC_FIXED, "Button", CHECK, 158, 281, 137, 13
+    CONTROL "シーン切り替え時に終了", IDC_EXIT_SCENE, "Button", CHECK, 302, 281, 134, 13
+    CONTROL "", IDC_DIVIDER, "Static", SS_ETCHEDHORZ, 14, 302, 422, 1
+    PUSHBUTTON "初期値に戻す", IDC_DEFAULTS, 14, 309, 72, 17
+    LTEXT "", IDC_STATUS, 92, 308, 206, 20, SS_CENTERIMAGE
+    DEFPUSHBUTTON "保存", IDOK, 302, 309, 64, 17
+    PUSHBUTTON "閉じる", IDCANCEL, 372, 309, 64, 17
+END

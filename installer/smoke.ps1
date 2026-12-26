@@ -59,6 +59,18 @@ function Assert-Absent([string]$Path) {
     if(Test-Path -LiteralPath $Path){throw "Unexpected file at $Path"}
 }
 function Assert-Payload {
+    # Fixture redirects both Start menu shortcuts into the private app folder.
+    $shell=New-Object -ComObject WScript.Shell
+    foreach($name in 'OverlaySync','OverlaySync ログインと設定'){
+        $link=Join-Path $viewer "$name.lnk"
+        if(!(Test-Path -LiteralPath $link -PathType Leaf)){throw "Missing shortcut $name"}
+        $shortcut=$shell.CreateShortcut($link)
+        $expected=if($name -eq 'OverlaySync'){''}else{'--settings'}
+        if($shortcut.TargetPath -ne (Join-Path $viewer 'overlaysync.exe') -or
+           $shortcut.Arguments -cne $expected -or $shortcut.WorkingDirectory -ne $viewer){
+            throw "Wrong target, arguments or working directory in $name"
+        }
+    }
     foreach($name in 'overlaysync.exe','openvr_api.dll','OpenVR-LICENSE.txt','WebView2-LICENSE.txt','ZXing-LICENSE.txt','ZXing-NOTICES.txt','README.md'){
         Assert-Same "$viewer/$name" "$buildRoot/OverlaySync/$name"
     }
@@ -110,6 +122,8 @@ foreach($item in "$bin/dxgi.dll","$bin/OverlaySync.addon64","$bin/ReShade.ini","
     Assert-Absent $item
 }
 Assert-Absent "$viewer/steamvr.ini"
+Assert-Absent "$viewer/OverlaySync.lnk"
+Assert-Absent "$viewer/OverlaySync ログインと設定.lnk"
 Assert-Absent "$viewer/MPL-2.0.txt"
 Assert-Absent "$viewer/ReShade-LICENSE.txt"
 Invoke-Fixture 'reinstall'

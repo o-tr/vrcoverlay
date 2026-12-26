@@ -200,7 +200,9 @@ public:
 struct AnchorTracker::Impl {
     vr::VROverlayHandle_t handle;
     double fallbackWidth;
-    const bool fixed;
+    ViewerSettings settings;
+    double lastTrackedMs{};
+    bool unstableFrame=false;
     Quad split[2],edgeScan;
     Surface edges;
     scene_feed::Bounds allocated,extent,region,pending,recommended;
@@ -227,19 +229,18 @@ struct AnchorTracker::Impl {
     std::optional<Pose> forecast;
     double frameMs{},previousReadMs{},intervalMs{},decodeMs{};
     std::optional<Pose> candidate,lock;
-    ULONGLONG nextClock{},fastUntil{};
+    ULONGLONG lastClockPoll{},fastUntil{};
     int decoded{},measured{},predicted{},reused{};
-    ULONGLONG candidateAt{},lastGood{},nextCapture{},nextLog{},lockedAt{},activeUntil{};
+    ULONGLONG candidateAt{},lastGood{},nextCapture{},nextLog{},lockedAt{},searchStarted{};
     uint64_t generation{};
     unsigned scenePID{},scans{};
     PlaybackClock clock;
     int locks=0,lastCount[2]{};
     std::string lockedUrl,candidateUrl;
     bool dirty=false,visible=false;
-    static constexpr ULONGLONG searchFast=10000;
 
-    Impl(ID3D11Device* dev,vr::VROverlayHandle_t overlay,double hint,bool fixedAnchor)
-      : handle(overlay),fallbackWidth(hint),fixed(fixedAnchor) {
+    Impl(ID3D11Device* dev,vr::VROverlayHandle_t overlay,const ViewerSettings& options,double width)
+      : handle(overlay),fallbackWidth(width),settings(options) {
         if(!vr::VRCompositor()) throw std::runtime_error("SteamVR compositor unavailable");
         if(!feed.init(dev)) throw std::runtime_error("SteamVR scene channel unavailable");
         std::wcout<<L"Source: waiting for SteamVR scene input"<<std::endl;
@@ -391,15 +392,35 @@ struct AnchorTracker::Impl {
         since=GetTickCount64();
         nextInputLog=since+2000;
         lastInvalidPose=0;
-        activeUntil=since+searchFast;
+        searchStarted=since;
+        lastTrackedMs=0;
         clock={};
         lockedUrl.clear();
         lastGood=nextCapture=nextLog=lockedAt=lastRaw=0;
-        lastPoseAt=settleUntil=nextClock=0;
+        lastPoseAt=settleUntil=lastClockPoll=0;
         lastCount[0]=lastCount[1]=0;
     }
+    void configure(const ViewerSettings& options,double width) {
+        const bool resizeBoard=width!=fallbackWidth;
+        const bool changeMotion=settings.fixedAnchor!=options.fixedAnchor ||
+                                settings.predictMotion!=options.predictMotion;
+        settings=options;
+        fallbackWidth=width;
+        if(resizeBoard) reset();
+        else {
+            if(changeMotion) clearMeasurements();
+            fastUntil=0;
+            nextCapture=0;
+        }
+    }
     bool idle() const {
-        return !sceneAllowed || (!lock && !candidate && GetTickCount64()>=activeUntil);
+        return !sceneAllowed || (!lock && !candidate && settings.idleDue(GetTickCount64(),searchStarted));
+    }
+    double trackingDelay(ULONGLONG now) const {
+        // Time deliberately spent between captures is not a missed marker.
+        // Only count the gap spanned by images that actually reached us.
+        return settings.trackingDelay(!settings.fixedAnchor && now<fastUntil,
+                                      unstableFrame || lastRaw>visibility.lastSeen+300);
     }
     const wchar_t* waiting() const {
         const auto now=GetTickCount64();
@@ -480,19 +501,20 @@ struct AnchorTracker::Impl {
         lastRaw=now;
         if(visible) {
             if(!recheck && frame.stable) frame.board=lock;
-            // Keep tracking motion at full speed. After acquiring the
-            // clock, a roughly one-second poll still detects a held frame.
-            if(!recheck && now<nextClock) frame.cornersOnly=true;
-            else nextClock=now+900;
+            // Clock cadence is independent of the much cheaper corner scans.
+            if(!recheck && !clock.pollDue(now,lastClockPoll,settings.clockMs,settings.seekClockMs))
+                frame.cornersOnly=true;
+            else lastClockPoll=now;
             // Reuse only observations of this exact stereo image. A clock
             // scan must still run if the previous pass read only corners.
             frame.identical=frame.board && previousTags && now<=lastGood+100 &&
                 (frame.cornersOnly || previousTags->front().front().second>=0);
             // Give the compositor the next request while this pair is
             // decoded. Only a single shared pair can ever be outstanding.
-            const bool fast=!fixed && frame.stable && now<fastUntil;
-            nextCapture=now+(fast?0:!frame.stable || now>visibility.lastSeen+300?60:16);
-            if(fast) feed.request(now);
+            lastTrackedMs=frame.receivedMs;
+            unstableFrame=!frame.stable;
+            nextCapture=now;
+            if(!trackingDelay(now)) feed.request(now);
         }
         copying=std::move(frame);
     }
@@ -538,7 +560,7 @@ struct AnchorTracker::Impl {
         if(reading.generation!=generation || now-reading.time>400) return;
         if(reading.probe) {
             if(reading.found) {
-                activeUntil=now+searchFast;
+                searchStarted=now;
                 nextCapture=now;
             }
             return;
@@ -556,7 +578,7 @@ struct AnchorTracker::Impl {
             for(int t:reading.centerOnly) if(t>=0 && t!=center) return;
             for(const auto& eye:obs) for(const auto& tag:eye)
                 if(tag.url!=lockedUrl || (tag.second>=0 && tag.second!=center)) return;
-            clock.read(center,reading.time);
+            clock.read(center,reading.time,settings.clockMs);
             if(tags.empty()) {
                 if(now>=nextLog) {
                     std::wcout<<L"Anchor center clock t="<<center<<L" markers=0"<<std::endl;
@@ -581,7 +603,7 @@ struct AnchorTracker::Impl {
                     second=tag.second;
                 }
             }
-            clock.read(second,reading.time);
+            clock.read(second,reading.time,settings.clockMs);
             return;
         }
         if(!tags.empty() && lock && !tags.front().url.empty() && tags.front().url!=lockedUrl)
@@ -599,7 +621,7 @@ struct AnchorTracker::Impl {
         if(fit->url!=lockedUrl && fit->url!=candidateUrl) clock={};
         // The first frame may have supplied the URL and clock, while a
         // later frame supplied the second marker needed for placement.
-        if(auto sample=history.clockSample()) clock.read(sample->second,sample->time);
+        if(auto sample=history.clockSample()) clock.read(sample->second,sample->time,settings.clockMs);
         // A stationary board is rendered by SteamVR in absolute coordinates.
         // No per-head-movement updates, and no smoothing lag on head turns.
         const bool confirmed=lock && fit->stereo &&
@@ -609,7 +631,7 @@ struct AnchorTracker::Impl {
                !nearby(*candidate,fit->pose)) {
                 candidate=fit->pose; candidateAt=reading.time;
                 candidateUrl=fit->url;
-                nextCapture=now;
+                nextCapture=now+settings.confirmMs;
                 return;
             }
             if(!lock) {
@@ -625,7 +647,7 @@ struct AnchorTracker::Impl {
         ++measured;
         candidate.reset();
         candidateUrl.clear();
-        const bool reliable=visible && !fixed && fit->stereo && fit->rms<1.25 &&
+        const bool reliable=visible && !settings.fixedAnchor && fit->stereo && fit->rms<1.25 &&
                             obs[0].size()>=2 && obs[1].size()>=2;
         std::optional<Pose> next;
         if(reliable) {
@@ -639,21 +661,21 @@ struct AnchorTracker::Impl {
             if(dt>3 && dt<40 && now<fastUntil)
                 intervalMs=intervalMs>0 ? std::lerp(intervalMs,dt,.2) : dt;
             const double period=frameMs>0?frameMs:intervalMs;
-            if(age<40 && period>0)
+            if(settings.predictMotion && age<40 && period>0)
                 next=movement.predict(fit->pose,reading.receivedMs,std::max(period,.5*period+age));
             else movement={};
         } else movement={};
         if(!lock) {
             lock=fit->pose;
             dirty=true;
-        } else if(!fixed) {
+        } else if(!settings.fixedAnchor) {
             auto placement=stability.select(*lock,fit->pose,next,reading.receivedMs,reading.head);
             if(placement) {
                 lock=placement->measured;
                 forecast=placement->forecast;
                 if(forecast) ++predicted;
                 dirty=true;
-                if(reliable) {fastUntil=now+600;nextCapture=now;}
+                if(reliable) {fastUntil=now+settings.boostMs;nextCapture=now;}
             } else if(forecast) {
                 forecast.reset();
                 dirty=true;
@@ -704,7 +726,9 @@ struct AnchorTracker::Impl {
     }
     void checkInput(ULONGLONG now,bool shown) {
         using scene_feed::InputState;
-        switch(scene_feed::inputState(now,lastRaw,connected,shown && lock)) {
+        // An intentional idle sleep can be longer than the feed timeout.
+        if(idle() && scene_feed::recent(now,lastRaw,settings.idleMs+scene_feed::timeout)) return;
+        switch(scene_feed::inputState(now,lastRaw,connected,shown && lock,settings.hideMs())) {
         case InputState::waiting:
             if(now>=nextInputLog) logInput(now,L"waiting for stereo");
             break;
@@ -718,7 +742,7 @@ struct AnchorTracker::Impl {
                 ++generation;
                 copying.reset();
                 clearMeasurements();
-                nextCapture=nextEdges=nextClock=lastPoseAt=0;
+                nextCapture=nextEdges=lastClockPoll=lastPoseAt=0;
             } else if(now>=nextInputLog) logInput(now,L"holding anchor");
             break;
         case InputState::lost:
@@ -761,11 +785,14 @@ struct AnchorTracker::Impl {
         if(worker.valid() && worker.wait_for(std::chrono::milliseconds(0))==std::future_status::ready)
             accept(worker.get(),now);
         if(candidate && now>candidateAt+500) {candidate.reset();candidateUrl.clear();}
-        if(lock && (visible ? visibility.expired(now) : now>lastGood+1400)) reset();
+        if(lock && (visible ? visibility.expired(now,settings.hideMs()) : now>lastGood+1400)) reset();
         if(!worker.valid()) {
             if(copying) startDecode(ctx);
-            else if(now>=nextCapture) {
-                nextCapture=now+(idle()?1000:candidate?45:visible?62:lock?65:95);
+            // Gate only new captures. GPU readback, decoding, timeouts and
+            // overlay placement must keep progressing at the UI tick rate.
+            else if(now>=nextCapture && (!visible || nowMs()-lastTrackedMs>=trackingDelay(now))) {
+                nextCapture=now+(idle()?settings.idleMs:candidate?settings.confirmMs:
+                                 lock?settings.acquireMs:settings.searchMs);
                 capture(ctx,now);
             }
         }
@@ -787,20 +814,30 @@ struct AnchorTracker::Impl {
     }
 };
 
-AnchorTracker::AnchorTracker(ID3D11Device* dev,vr::VROverlayHandle_t handle,double hint,bool fixed)
-    : impl(std::make_unique<Impl>(dev,handle,hint,fixed)) {}
+AnchorTracker::AnchorTracker(ID3D11Device* dev,vr::VROverlayHandle_t handle,const ViewerSettings& settings,double width)
+    : impl(std::make_unique<Impl>(dev,handle,settings,width)) {}
+void AnchorTracker::configure(const ViewerSettings& settings,double width){impl->configure(settings,width);}
 AnchorTracker::~AnchorTracker()=default;
 void AnchorTracker::reset(){impl->reset();}
 bool AnchorTracker::hasLocked() const {return impl->locks>0;}
 uint64_t AnchorTracker::lastSeen() const {return impl->visibility.lastSeen;}
 DWORD AnchorTracker::pollDelay() const {
     const auto now=GetTickCount64();
-    if(!impl->visible || impl->holding || now>impl->visibility.lastSeen+300) return 10;
-    if(now<impl->fastUntil) return 1;
-    return impl->copying || impl->worker.valid() || now>=impl->nextCapture ? 2 : 6;
+    if(!impl->sceneAllowed || !impl->connected) return 100;
+    const bool pending=impl->copying || impl->worker.valid();
+    if(!impl->visible) {
+        // Sleep between idle scans, never during the GPU handoff or decode.
+        if(pending) return 2;
+        if(now>=impl->nextCapture) return 6;
+        const auto limit=impl->idle() && !impl->rendering.active() ? 100u : 16u;
+        return DWORD(std::min<ULONGLONG>(impl->nextCapture-now,limit));
+    }
+    if(impl->holding) return 10;
+    const auto delay=impl->trackingDelay(now);
+    if(!delay) return 1;
+    if(pending) return 2;
+    return DWORD(std::clamp(delay-(nowMs()-impl->lastTrackedMs),1.,6.));
 }
-// An idle sleep would use most of the freshness budget during an extra draw.
-bool AnchorTracker::idle() const {return impl->idle() && !impl->rendering.active();}
 const std::string& AnchorTracker::url() const {return impl->lockedUrl;}
 PlaybackTarget AnchorTracker::playback() const {
     auto now=GetTickCount64();
@@ -818,7 +855,7 @@ std::wstring AnchorTracker::status() const {
     else if(!impl->lastRaw) s<<L"合成前映像待ち";
     else if(impl->recheck) s<<L"解像度の再確認中。スクリーン全体を正面から見てください";
     else if(impl->idle()) s<<L"IDLE";
-    else if(impl->visible && (impl->fixed || GetTickCount64()-impl->lastGood>500)) s<<L"HOLD";
+    else if(impl->visible && (impl->settings.fixedAnchor || GetTickCount64()-impl->lastGood>500)) s<<L"HOLD";
     else s<<(impl->lock?L"LOCK":L"SCAN")<<L"  L"<<impl->lastCount[0]<<L" R"<<impl->lastCount[1];
     if(impl->lock && impl->clock.second>=0) s<<L"   QR "<<impl->clock.second<<L"s";
     return s.str();

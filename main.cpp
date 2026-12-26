@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include "vendor/openvr.h"
 #include <d3d11.h>
 #include <winrt/Windows.Foundation.h>
@@ -28,6 +29,26 @@ namespace fs=std::filesystem;
 #include "tests/qr-transport.h"
 #include "tracking.h"
 #include "preview.h"
+#include "settings-window.h"
+
+// Avoid loading the OpenVR client repeatedly while the headset is offline.
+// Only a compositor in this Windows session can supply the scene textures.
+bool compositorRunning() {
+    DWORD session{};
+    if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)) return false;
+    auto snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(snapshot==INVALID_HANDLE_VALUE) return false;
+    winrt::handle processes{snapshot};
+    PROCESSENTRY32W entry{};
+    entry.dwSize=sizeof(entry);
+    if(!Process32FirstW(processes.get(),&entry)) return false;
+    do {
+        DWORD other{};
+        if(!_wcsicmp(entry.szExeFile,L"vrcompositor.exe") &&
+           ProcessIdToSessionId(entry.th32ProcessID,&other) && other==session) return true;
+    } while(Process32NextW(processes.get(),&entry));
+    return false;
+}
 
 struct Overlay {
     vr::VROverlayHandle_t handle{};
@@ -40,10 +61,23 @@ struct Overlay {
         if(error) throw std::runtime_error(vr::VROverlay()->GetOverlayErrorNameFromEnum(error));
     }
     bool shown=false;
-    void start() {
+    bool connect() {
+        // The compositor can exit between the check and VR_Init. Background
+        // is the OpenVR mode that never starts or keeps SteamVR running.
         vr::EVRInitError error{};
-        system=vr::VR_Init(&error,vr::VRApplication_Overlay);
-        if(error) throw std::runtime_error(vr::VR_GetVRInitErrorAsEnglishDescription(error));
+        system=vr::VR_Init(&error,vr::VRApplication_Background);
+        if(!system) {
+            if(error==vr::VRInitError_Init_NoServerForBackgroundApp ||
+               error==vr::VRInitError_Init_ShuttingDown || error==vr::VRInitError_Init_Retry ||
+               error==vr::VRInitError_IPC_ConnectFailed || error==vr::VRInitError_IPC_CompositorConnectFailed)
+                return false;
+            throw std::runtime_error(vr::VR_GetVRInitErrorAsEnglishDescription(error));
+        }
+        if(!vr::VRCompositor() || !vr::VROverlay()) {
+            vr::VR_Shutdown();
+            system=nullptr;
+            return false;
+        }
         int32_t index=-1;
         system->GetDXGIOutputInfo(&index);
         if(index>=0) {
@@ -54,6 +88,7 @@ struct Overlay {
         auto api=vr::VROverlay();
         check(api->CreateOverlay("overlaysync.phase0","OverlaySync",&handle));
         check(api->SetOverlayFlag(handle,vr::VROverlayFlags_IgnoreTextureAlpha,true));
+        return true;
     }
     void hide() {
         if(shown) check(vr::VROverlay()->HideOverlay(handle));
@@ -209,12 +244,14 @@ void waitInput(DWORD ms) {
 }
 
 // Share the playback profile, but never capture a login window or install
-// the playback scripts in it. Only a preview button can start this view.
+// the playback scripts in it. Only a user action can start this view.
 void openLogin(WebPlayer& web,HWND owner,const LoginService& service) {
+    const auto started=GetTickCount64();
     WNDCLASSW wc{};
     wc.lpfnWndProc=DefWindowProcW;
     wc.hInstance=GetModuleHandleW(nullptr);
     wc.lpszClassName=L"OverlaySyncLogin";
+    wc.hbrBackground=GetSysColorBrush(COLOR_WINDOW);
     wc.hIcon=LoadIconW(wc.hInstance,MAKEINTRESOURCEW(101));
     wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
     if(!RegisterClassW(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) throw_last_error();
@@ -223,23 +260,104 @@ void openLogin(WebPlayer& web,HWND owner,const LoginService& service) {
     auto& r=monitor.rcWork;
     const auto w=std::min(1160L,r.right-r.left),h=std::min(840L,r.bottom-r.top);
     const auto title=std::wstring(service.label)+L" にログイン  |  F2 または × で戻る";
-    web.window=CreateWindowExW(0,wc.lpszClassName,title.c_str(),WS_CAPTION|WS_SYSMENU,
+    web.window=CreateWindowExW(0,wc.lpszClassName,(title+L"  |  ブラウザーを準備中").c_str(),WS_CAPTION|WS_SYSMENU,
         (r.left+r.right-w)/2,(r.top+r.bottom-h)/2,w,h,owner,nullptr,wc.hInstance,nullptr);
     if(!web.window) throw_last_error();
+    ShowWindow(web.window,SW_SHOW);
+    SetForegroundWindow(web.window);
     web.initialize(WebPlayer::profilePath(false));
-    web.restrictNavigation([service,host=web.window,title](std::wstring_view uri,UINT64) {
+    const auto ready=GetTickCount64();
+    std::wcout<<L"Login: WebView2 ready elapsed_ms="<<ready-started<<std::endl;
+    // Track the initial document, including HTTP redirects. Never log a
+    // sign-in URL, a redirect target or the contents of a sign-in page.
+    struct Load {std::wstring caption;UINT64 id{};bool finished=false;};
+    auto load=std::make_shared<Load>();
+    web.restrictNavigation([service,host=web.window,title,load](std::wstring_view uri,UINT64 id) {
         if(!service.permits(uri)) {
+            load->id=0;
             SetWindowTextW(host,L"この移動先には対応していません  |  F2 または × で戻る");
             return false;
         }
         auto origin=uri.substr(0,uri.find(L'/',8));
-        SetWindowTextW(host,(title+L"  |  "+std::wstring(origin)).c_str());
+        load->id=id;
+        load->caption=title+L"  |  "+std::wstring(origin);
+        SetWindowTextW(host,(load->caption+(load->finished?L"":L"  |  読み込み中")).c_str());
         return true;
     });
+    EventRegistrationToken token{};
+    check_hresult(web.view->add_NavigationCompleted(
+        Microsoft::WRL::Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [load,ready,host=web.window](ICoreWebView2*,ICoreWebView2NavigationCompletedEventArgs* e)->HRESULT {
+                UINT64 id{};
+                if(load->finished || !load->id || FAILED(e->get_NavigationId(&id)) || id!=load->id) return S_OK;
+                load->finished=true;
+                BOOL ok=FALSE;
+                e->get_IsSuccess(&ok);
+                if(IsWindow(host)) SetWindowTextW(host,load->caption.c_str());
+                std::wcout<<L"Login: navigation ms="<<GetTickCount64()-ready<<L" ok="<<ok<<std::endl;
+                return S_OK;
+            }).Get(),&token));
     check_hresult(web.view->Navigate(service.page));
-    ShowWindow(web.window,SW_SHOW);
-    SetForegroundWindow(web.window);
     check_hresult(web.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC));
+}
+
+// Service the same sign-in controls before and after connecting to SteamVR.
+bool pumpViewer(Preview& preview,SettingsWindow& settings,std::unique_ptr<WebPlayer>& login,
+                Player* player=nullptr,anchor::AnchorTracker* tracker=nullptr) {
+    const auto wnd=preview.wnd ? preview.wnd : settings.window;
+    if(!wnd) return false;
+    settings.allowLogin(!player);
+    MSG msg{};
+    while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+        if(msg.message==WM_QUIT) return false;
+        if(msg.hwnd==preview.wnd && msg.message==viewerSettingsSaved) {
+            settings.reload();
+            continue;
+        }
+        if(settings.window && IsDialogMessageW(settings.window,&msg)) continue;
+        if(preview.key(msg)) continue;
+        if(login && ((msg.hwnd==login->window && msg.message==WebPlayer::toggleMessage) ||
+                     (msg.message==WM_KEYDOWN && msg.wParam==VK_F2 && msg.hwnd==login->window))) {
+            auto owner=GetWindow(login->window,GW_OWNER);
+            login.reset();
+            SetForegroundWindow(IsWindow(owner)?owner:wnd);
+            continue;
+        }
+        if(tracker && (msg.hwnd==wnd || IsChild(wnd,msg.hwnd)) && msg.message==WM_KEYDOWN && msg.wParam==VK_F5)
+            tracker->reset();
+        if(player && msg.hwnd==player->web.window && msg.message==WebPlayer::toggleMessage) {
+            player->web.toggle(wnd);
+            continue;
+        }
+        if(player && player->web.window && msg.hwnd==wnd && msg.message==WM_KEYDOWN &&
+           msg.wParam==VK_F2 && !(msg.lParam&(1<<30)))
+            player->web.toggle(wnd);
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
+    if(!IsWindow(wnd)) return false;
+    if(login && !IsWindow(login->window)) login.reset();
+    if(preview.settingsRequested) {
+        preview.settingsRequested=false;
+        settings.open(wnd);
+    }
+    auto owner=settings.requested ? settings.window : wnd;
+    auto service=settings.requested ? settings.requested : preview.requested;
+    settings.requested=preview.requested=nullptr;
+    if(service && !player) {
+        if(login) SetForegroundWindow(login->window);
+        else try {
+            login=std::make_unique<WebPlayer>();
+            openLogin(*login,owner,*service);
+        } catch(...) {
+            const bool dismissed=login && login->window && !IsWindow(login->window);
+            login.reset();
+            if(!IsWindow(wnd)) return false;
+            if(dismissed) return true;
+            MessageBoxW(wnd,L"ログイン画面を開けませんでした。WebView2 の動作を確認してください。",
+                        L"OverlaySync",MB_OK|MB_ICONERROR);
+        }
+    }
+    return IsWindow(wnd)!=FALSE;
 }
 
 int wmain(int argc,wchar_t** argv) try {
@@ -249,14 +367,17 @@ int wmain(int argc,wchar_t** argv) try {
     GetModuleFileNameW(nullptr,path,MAX_PATH);
     const auto appDir=fs::path(path).parent_path();
     fs::path patterns=appDir/L"url-patterns.txt";
-    bool probe=false,fixed=false,noPreview=false,exitWithScene=false;
+    std::optional<fs::path> preferences;
+    bool probe=false,fixed=false,noPreview=false,exitWithScene=false,settingsOnly=false;
     int contentSeconds=0;
-    ULONGLONG playerTimeout=60;
-    double boardWidth=0;
+    std::optional<unsigned> playerTimeout;
+    std::optional<double> boardWidth;
     Crop crop;
     for(int i=1;i<argc;++i) {
         std::wstring arg=argv[i];
         if(arg==L"--probe") probe=true;
+        else if(arg==L"--settings") settingsOnly=true;
+        else if(arg==L"--settings-file" && i+1<argc) preferences=fs::absolute(argv[++i]);
         else if(arg==L"--qr-patterns" && i+1<argc) patterns=argv[++i];
         else if(arg==L"--seek-only") continue; // Accepted for existing shortcuts. All sync uses seeks.
         else if(arg==L"--content-seconds" && i+1<argc) {
@@ -276,23 +397,55 @@ int wmain(int argc,wchar_t** argv) try {
         else if(arg==L"--anchor-width" && i+1<argc) boardWidth=std::stod(argv[++i]);
         else return 2;
     }
-    if(!(boardWidth>=0 && boardWidth<300)) return 2;
+    if(boardWidth && !(*boardWidth>=0 && *boardWidth<300)) return 2;
+    if(settingsOnly && (probe || noPreview)) return 2;
     const auto policy=anchor::UrlPolicy::load(patterns);
     init_apartment(apartment_type::single_threaded);
-    if(!GraphicsCaptureSession::IsSupported()) return 3;
-    SizeInt32 size{960,540};
-    auto caption=L"OverlaySync  |  F2  操作画面";
+    SettingsWindow settings(policy,preferences.value_or(probe ? fs::path{} : SettingsWindow::localPath()),
+                            playerTimeout.value_or(0));
     Preview preview;
+    std::unique_ptr<WebPlayer> login;
+    if(settingsOnly) {
+        // Standalone sign-in and preferences never enter OpenVR or capture.
+        DWORD pid{};
+        if(GetConsoleProcessList(&pid,1)==1) FreeConsole();
+        settings.open(nullptr);
+        while(pumpViewer(preview,settings,login)) WaitMessage();
+        return 0;
+    }
+    SizeInt32 size{960,540};
+    auto caption=L"OverlaySync  |  F2  操作画面   |   F3 設定";
     preview.create(caption,!noPreview && !probe ? &policy : nullptr);
     HWND wnd=preview.wnd;
-    preview.waitText(L"SteamVR への接続を待っています");
-    Overlay overlay;
-    overlay.start();
+    preview.waitText(L"SteamVR の起動を待っています");
     fitPreview(wnd,size);
     if(!probe && !noPreview) {
         ShowWindow(wnd,SW_SHOWNOACTIVATE);
         if(!IsWindowVisible(wnd)) ShowWindow(wnd,SW_SHOWNOACTIVATE);
     }
+    Overlay overlay;
+    const auto deadline=GetTickCount64()+12000;
+    ULONGLONG nextConnect=0;
+    for(;;) {
+        if(!pumpViewer(preview,settings,login)) return 0;
+        const auto now=GetTickCount64();
+        if(now>=nextConnect) {
+            if(compositorRunning()) {
+                preview.waitText(L"SteamVR に接続しています");
+                if(overlay.connect()) break;
+            } else {
+                if(!nextConnect) std::wcout<<L"Source: waiting for SteamVR startup"<<std::endl;
+                preview.waitText(L"SteamVR の起動を待っています");
+            }
+            if((probe || noPreview) && now>=deadline) {
+                std::wcerr<<L"SteamVR is not running"<<std::endl;
+                return 7;
+            }
+            nextConnect=now+1000;
+        }
+        waitInput(DWORD(nextConnect-now));
+    }
+    if(!GraphicsCaptureSession::IsSupported()) return 3;
     com_ptr<ID3D11Device> dev;
     com_ptr<ID3D11DeviceContext> ctx;
     com_ptr<IDXGISwapChain> swap;
@@ -310,10 +463,22 @@ int wmain(int argc,wchar_t** argv) try {
     auto device=inspect.as<IDirect3DDevice>();
     constexpr auto fmt=DirectXPixelFormat::B8G8R8A8UIntNormalized;
     std::unique_ptr<Player> player;
-    std::unique_ptr<WebPlayer> login;
     std::string playingUrl;
     ULONGLONG openedAt=0;
-    anchor::AnchorTracker tracker(dev.get(),overlay.handle,boardWidth,fixed);
+    // CLI overrides only affect this run, never the saved preferences.
+    auto effective=[&] {
+        auto options=settings.values;
+        if(playerTimeout) {
+            options.closeSeconds=*playerTimeout;
+            if(*playerTimeout) options.hideSeconds=std::min(options.hideSeconds,*playerTimeout);
+        }
+        if(fixed) options.fixedAnchor=1;
+        if(exitWithScene) options.exitWithScene=1;
+        return options;
+    };
+    auto options=effective();
+    auto width=[&] {return boardWidth.value_or(options.widthCm/100.);};
+    anchor::AnchorTracker tracker(dev.get(),overlay.handle,options,width());
     unsigned scenePid=0;
     SizeInt32 output{960,540};
     Probe stats;
@@ -346,48 +511,17 @@ int wmain(int argc,wchar_t** argv) try {
             }
             if(quit) break;
         }
-        MSG msg{};
-        while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
-            if(preview.key(msg)) continue;
-            if(login && ((msg.hwnd==login->window && msg.message==WebPlayer::toggleMessage) ||
-                         (msg.message==WM_KEYDOWN && msg.wParam==VK_F2 && msg.hwnd==login->window))) {
-                login.reset();
-                SetForegroundWindow(wnd);
-                continue;
-            }
-            if((msg.hwnd==wnd || IsChild(wnd,msg.hwnd)) && msg.message==WM_KEYDOWN && msg.wParam==VK_F5) {
-                tracker.reset();
-            }
-            if(player && msg.hwnd==player->web.window && msg.message==WebPlayer::toggleMessage) {
-                player->web.toggle(wnd);
-                continue;
-            }
-            if(player && player->web.window && msg.hwnd==wnd && msg.message==WM_KEYDOWN &&
-               msg.wParam==VK_F2 && !(msg.lParam&(1<<30)))
-                player->web.toggle(wnd);
-            TranslateMessage(&msg); DispatchMessageW(&msg);
-        }
-        if(!IsWindow(wnd)) break;
-        if(login && !IsWindow(login->window)) login.reset();
-        if(auto service=preview.requested; service && !player) {
-            preview.requested=nullptr;
-            if(login) SetForegroundWindow(login->window);
-            else try {
-                login=std::make_unique<WebPlayer>();
-                openLogin(*login,wnd,*service);
-            } catch(...) {
-                login.reset();
-                if(!IsWindow(wnd)) break;
-                MessageBoxW(wnd,L"ログイン画面を開けませんでした。WebView2 の動作を確認してください。",
-                            L"OverlaySync",MB_OK|MB_ICONERROR);
-            }
+        if(!pumpViewer(preview,settings,login,player.get(),&tracker)) break;
+        if(auto updated=effective();updated!=options) {
+            options=updated;
+            tracker.configure(options,width());
         }
         auto now=GetTickCount64();
         bool ready=true;
         {
             auto pid=vr::VRCompositor()->GetCurrentSceneFocusProcess();
             if(scenePid!=pid) {
-                if(scenePid && (exitWithScene || (probe && player))) break;
+                if(scenePid && (options.exitWithScene || (probe && player))) break;
                 if(player) closePlayer();
                 scenePid=pid;
             }
@@ -411,7 +545,7 @@ int wmain(int argc,wchar_t** argv) try {
             // single corner. The separate login view has no QR lifetime.
             if(ready) lastQr=tracker.lastSeen();
             const bool awaitingInput=player && player->web.needsInteraction();
-            if(player && playerTimeout && now>=lastQr+playerTimeout*1000 &&
+            if(player && !ready && options.closeDue(now,lastQr) &&
                !(awaitingInput && !player->web.hidden)) {
                 std::wcout<<L"Closing idle player missing_ms="<<now-lastQr<<std::endl;
                 closePlayer();
@@ -481,7 +615,7 @@ int wmain(int argc,wchar_t** argv) try {
         }
         if(probe && (player ? now-openedAt>=14500 : now-start>=12000)) break;
         if(!player || !player->source) {
-            waitInput(!scenePid ? 250 : tracker.idle() ? 100 : 16);
+            waitInput(!scenePid ? 250 : tracker.pollDelay());
             continue;
         }
         const bool showPreview=ready && preview.visible();
@@ -494,7 +628,10 @@ int wmain(int argc,wchar_t** argv) try {
         }
         previewShown=showPreview;
         // Leaving frames in the pool also stops the capture behind it.
-        if(!ready && !probe && tracker.url().empty() && now<nextHidden) {waitInput(30);continue;}
+        if(!ready && !probe && tracker.url().empty() && now<nextHidden) {
+            waitInput(std::min<DWORD>(30,tracker.pollDelay()));
+            continue;
+        }
         auto frame=player->pool.TryGetNextFrame();
         if(!frame) {
             // A paused or static player may have no new capture on reacquisition.

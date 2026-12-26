@@ -1,4 +1,7 @@
 #include "preview.h"
+#include "settings-window.h"
+#include "settings-ids.h"
+#include <fstream>
 #include "playback-navigation.h"
 #include <iostream>
 #include <stdexcept>
@@ -244,6 +247,109 @@ void playbackRedirects() {
         require(!amazon.starting(url,1) && !loginServiceFor(prime)->permits(url),"Broad Amazon redirect");
 }
 
+void settingsDialog(const anchor::UrlPolicy& policy,Preview& preview) {
+    namespace fs=std::filesystem;
+    const auto dir=fs::temp_directory_path()/(L"OverlaySync-test-"+std::to_wstring(GetCurrentProcessId()));
+    require(fs::create_directory(dir),"Settings fixture unavailable");
+    const auto file=dir/L"viewer.ini";
+    ViewerSettings defaults;
+    require(defaults.trackingDelay(false,false)==16 && defaults.trackingDelay(true,false)==0 &&
+            defaults.trackingDelay(true,true)==60,"Unexpected tracking defaults");
+    require(!defaults.idleDue(10999,1000) && defaults.idleDue(11000,1000),"Idle boundary");
+    require(!defaults.closeDue(60999,1000) && defaults.closeDue(61000,1000),"Close boundary");
+    SettingsWindow panel(policy,file);
+    panel.open(preview.wnd,false);
+    const auto w=panel.window;
+    auto shown=[&](int id){return (GetWindowLongW(GetDlgItem(w,id),GWL_STYLE)&WS_VISIBLE)!=0;};
+    auto click=[&](int id){SendDlgItemMessageW(w,id,BM_CLICK,0,0);};
+    auto set=[&](int id,unsigned n){SetDlgItemInt(w,id,n,FALSE);};
+    auto canSave=[&]{return IsWindowEnabled(GetDlgItem(w,IDOK))!=FALSE;};
+    auto height=[&]{RECT r{};GetClientRect(w,&r);return r.bottom;};
+    const auto initialHeight=height();
+    require(panel.values==defaults && !shown(IDC_CLOCK) && shown(IDC_TRACK) &&
+            shown(IDC_HIDE) && shown(IDC_CLOSE_PAGE),"Default settings should be compact");
+    for(int id=IDC_LOGIN_FIRST;id<=IDC_LOGIN_LAST;++id) {
+        click(id);
+        require(panel.requested==&loginServices[id-IDC_LOGIN_FIRST],"Incorrect settings login request");
+    }
+    panel.allowLogin(false);
+    click(IDC_LOGIN_FIRST);
+    require(!panel.requested && !IsWindowEnabled(GetDlgItem(w,IDC_LOGIN_FIRST)),"Sign-in while playing");
+    panel.allowLogin(true);
+    click(IDC_DETAILS);
+    require(shown(IDC_WIDTH_CM) && shown(IDC_FPS) && height()>initialHeight,"Advanced fields missing");
+    set(IDC_FPS,500);
+    require(!canSave(),"Out-of-range value did not disable Save");
+    click(IDC_DETAILS);
+    require(shown(IDC_FPS) && !fs::exists(file),"Invalid field was hidden");
+    click(IDC_DEFAULTS);
+    require(canSave(),"Defaults did not clear validation");
+    set(IDC_CLOSE_PAGE,9);
+    require(!canSave() && !fs::exists(file) && panel.values==defaults,"Close before mute accepted");
+    set(IDC_HIDE,3);
+    set(IDC_CLOCK,3000);
+    require(!canSave(),"Clock interval equal to hide delay accepted");
+    set(IDC_CLOCK,3001);
+    require(!canSave(),"Clock interval longer than hide delay accepted");
+    set(IDC_CLOCK,2999);
+    require(canSave(),"Shorter clock interval rejected");
+    set(IDC_CLOCK,900);
+    set(IDC_HIDE,1);
+    set(IDC_FPS,1);
+    require(!canSave(),"One FPS cannot confirm visibility before a one-second timeout");
+    set(IDC_FPS,2);
+    require(canSave(),"Higher FPS did not clear the error");
+    set(IDC_FPS,0);
+    require(canSave(),"Unlimited FPS was rejected");
+    set(IDC_TRACK,27); set(IDC_HIDE,3); set(IDC_CLOSE_PAGE,18);
+    set(IDC_FPS,25); set(IDC_CLOCK,1600); set(IDC_SEEK_CLOCK,80);
+    set(IDC_MOVING,7); set(IDC_BOOST,420); set(IDC_UNSTABLE,87);
+    set(IDC_SEARCH,115); set(IDC_SEARCH_SECONDS,7); set(IDC_IDLE,4000);
+    set(IDC_CONFIRM,37); set(IDC_ACQUIRE,77); set(IDC_WIDTH_CM,750);
+    click(IDC_PREDICT); click(IDC_FIXED); click(IDC_EXIT_SCENE);
+    require(!IsWindowEnabled(GetDlgItem(w,IDC_PREDICT)),"Prediction can be edited with fixed placement");
+    click(IDC_DETAILS);
+    require(!shown(IDC_FPS) && height()==initialHeight,"Collapsing settings failed");
+    click(IDOK);
+    const ViewerSettings changed{27,3,18,25,1600,7,420,87,80,115,4000,7,37,77,750,0,1,1};
+    require(panel.values==changed && fs::exists(file),"Settings were not saved together");
+    require(changed.trackingDelay(false,false)==40 && changed.trackingDelay(true,false)==40 &&
+            changed.trackingDelay(true,true)==87,"Tracking cap bypass or slower interval ignored");
+    require(changed.closeDue(20000,2000) && !changed.closeDue(19999,2000),"Custom close delay ignored");
+    SettingsWindow reopened(policy,file);
+    require(reopened.values==changed,"Preferences did not survive restart");
+    set(IDC_HIDE,1);
+    require(!canSave() && !shown(IDC_CLOCK),"Changing hide delay ignored a collapsed setting");
+    SendMessageW(w,WM_COMMAND,IDOK,0);
+    require(panel.values==changed && SettingsWindow(policy,file).values==changed,
+            "A direct Save command bypassed the disabled button");
+    click(IDC_DETAILS);
+    require(shown(IDC_CLOCK),"Could not show the clock interval to correct it");
+    set(IDC_HIDE,3);
+    require(canSave(),"Restoring the delay did not enable Save");
+    set(IDC_CLOSE_PAGE,0); set(IDC_SEARCH_SECONDS,0);
+    click(IDOK);
+    reopened.reload();
+    require(!reopened.values.closeDue(1000000,1) && !reopened.values.idleDue(1000000,1),
+            "Keep open or stay active ignored");
+    click(IDC_DEFAULTS);
+    require(panel.values!=defaults && GetDlgItemInt(w,IDC_TRACK,nullptr,FALSE)==16,"Defaults changed before saving");
+    click(IDOK);
+    reopened.reload();
+    require(reopened.values==defaults,"Restoring defaults did not persist");
+    click(IDCANCEL);
+    require(!panel.window && !IsWindow(w),"Settings window did not close");
+    for(auto invalid:{"trackMs=19\nhideSeconds=0\n","closeSeconds=8\n","idleMs=-1\n",
+                      "clockMs=3000\nhideSeconds=3\n","hideSeconds=2\nclockMs=2500\n",
+                      "hideSeconds=1\nmaxFps=1\n",
+                      "trackMs=33x\n","clockMs=999999999999999999\n","fixedAnchor=2\n"}) {
+        std::ofstream(file)<<invalid;
+        require(SettingsWindow(policy,file).values==defaults,"Invalid file partially applied");
+    }
+    fs::remove(file);
+    fs::remove(dir);
+}
+
 int wmain(int argc,wchar_t** argv) try {
     if(argc!=2) return 2;
     playbackNotices();
@@ -253,6 +359,10 @@ int wmain(int argc,wchar_t** argv) try {
     Preview preview;
     preview.create(L"Preview test",&policy);
     preview.waitText(L"Waiting");
+    settingsDialog(policy,preview);
+    SendMessageW(preview.settingsButton,BM_CLICK,0,0);
+    require(preview.settingsRequested,"Cannot open settings while waiting");
+    preview.settingsRequested=false;
     require(preview.buttons.size()==std::size(loginServices),"Default services missing or duplicated");
     RECT client{};
     GetClientRect(preview.wnd,&client);
@@ -273,6 +383,9 @@ int wmain(int argc,wchar_t** argv) try {
     }
     preview.waitText(L"");
     require(!preview.requested,"Stale request after playback");
+    require(!(GetWindowLongW(preview.settingsButton,GWL_STYLE)&WS_VISIBLE),"Settings over playback");
+    require(preview.key({preview.wnd,WM_KEYDOWN,VK_F3}) && preview.settingsRequested,
+            "Cannot access settings during playback");
     for(const auto& b:preview.buttons) {
         require(!(GetWindowLongW(b.hwnd,GWL_STYLE)&WS_VISIBLE),"Button during playback");
         SendMessageW(b.hwnd,BM_CLICK,0,0);
@@ -293,6 +406,10 @@ int wmain(int argc,wchar_t** argv) try {
     Preview filtered;
     filtered.create(L"Filtered",&limited);
     require(filtered.buttons.size()==1,"Service filter");
+    SettingsWindow settings(limited,{});
+    settings.open(filtered.wnd,false);
+    require(!IsWindowEnabled(GetDlgItem(settings.window,IDC_LOGIN_FIRST)) &&
+             IsWindowEnabled(GetDlgItem(settings.window,IDC_LOGIN_LAST)),"Settings ignored service filter");
     const auto& nico=*filtered.buttons.front().service;
     require(nico.permits(L"https://account.nicovideo.jp/login") &&
             nico.permits(L"https://www.nicovideo.jp/") &&

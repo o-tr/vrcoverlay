@@ -4,9 +4,9 @@ resources:
   - deployment.yaml
 images:
   - name: ghcr.io/o-tr/overlaysync-generator
-    newTag: v0.8.0
+    newTag: v0.9.0
   - name: ghcr.io/o-tr/overlaysync-generator-web
-    newTag: v0.8.0
+    newTag: v0.9.0
 configMapGenerator:
   - name: overlaysync-config
     literals:

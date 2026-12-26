@@ -7,6 +7,7 @@
 #include <cmath>
 #include "playback-clock.h"
 #include "playback-navigation.h"
+#include "playback-notice.h"
 #include "media-script.h"
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -135,7 +136,14 @@ struct WebPlayer {
     static fs::path profilePath(bool demo) {
         wchar_t local[MAX_PATH]{};
         check_hresult(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,local));
-        auto profile=fs::path(local)/L"VRCOverlay"/(demo ? L"WebView2Demo" : L"WebView2");
+        const auto root=fs::path(local);
+        auto profile=root/L"OverlaySync"/(demo ? L"WebView2Demo" : L"WebView2");
+        // Reuse the installed playback profile in place. Never copy sign-in
+        // data or expose it to the offline test host.
+        if(!demo && !fs::exists(profile)) {
+            auto previous=root/L"VRCOverlay"/L"WebView2";
+            if(fs::is_directory(previous)) return previous;
+        }
         fs::create_directories(profile);
         return profile;
     }
@@ -146,7 +154,7 @@ struct WebPlayer {
         SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
         int w=std::min({1280L,work.right-work.left,(work.bottom-work.top)*16/9})/16*16;
         int h=w*9/16;
-        window=CreateWindowExW(WS_EX_TOOLWINDOW|transparent,L"STATIC",L"VRCOverlay WebView2",WS_POPUP,
+        window=CreateWindowExW(WS_EX_TOOLWINDOW|transparent,L"STATIC",L"OverlaySync WebView2",WS_POPUP,
             (work.right+work.left-w)/2,(work.top+work.bottom-h)/2,w,h,
             nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
         if(!window || !SetLayeredWindowAttributes(window,0,0,LWA_ALPHA)) throw_last_error();
@@ -408,6 +416,24 @@ struct WebPlayer {
 
     bool needsInteraction() const {
         return (navigation && navigation->signingIn()) || (startup && startup->needsInput);
+    }
+
+    // Checked only before starting (or resuming) capture. A buffering event
+    // during playback must never cover a paused picture or an ongoing seek.
+    PlaybackNotice beforeCapture(ULONGLONG waited) const {
+        using enum PlaybackNotice;
+        if(navigation && navigation->signingIn())
+            return navigation->returningToPlayer() ? loading : signIn;
+        if(startup && startup->needsInput) return survey;
+        // The initial browser surface can be entirely blank. Let a real
+        // media observation through early, including a preroll. Bound the
+        // wait for slow pages, missing observers and manual play buttons.
+        if(!hidden || waited>=10000 || !navigation) return none;
+        if(feedback && !feedback->state.empty() && feedback->state!=L"waiting") return none;
+        if(!navigation->hasDocument()) return loading;
+        if(navigation->atPlayer() && navigation->site!=PlaybackSite::standard && feedback && waited<5000)
+            return loading;
+        return none;
     }
 
     // Observe only the top-level URL. Authentication stays in this WebView

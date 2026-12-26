@@ -16,13 +16,18 @@ function start(...args) {
 try {
   const api = start('--network=none', '--tmpfs', '/data:uid=1000,gid=1000',
     '-e', 'S3_NORMAL_ENDPOINT=https://storage.example.org', '-e', 'S3_NORMAL_BUCKET=example-movies',
-    '-e', 'S3_NORMAL_ACCESS_KEY=test', '-e', 'S3_NORMAL_SECRET_KEY=test', 'vrcoverlay-generator:ci');
+    '-e', 'S3_NORMAL_ACCESS_KEY=test', '-e', 'S3_NORMAL_SECRET_KEY=test', 'overlaysync-generator:ci');
   start('--network=container:' + api, '--tmpfs', '/tmp',
-    '--tmpfs', '/etc/nginx/conf.d:uid=1000,gid=1000', 'vrcoverlay-generator-web:ci');
+    '--tmpfs', '/etc/nginx/conf.d:uid=1000,gid=1000', 'overlaysync-generator-web:ci');
   const check = async () => {
     const base = 'http://127.0.0.1:8080';
     const page = await fetch(base + '/');
-    if (!page.ok || !(await page.text()).includes('VRCOverlay')) throw Error('Missing frontend');
+    if (!page.ok || !(await page.text()).includes('OverlaySync')) throw Error('Missing frontend');
+    for (const asset of ['mark.svg', 'logo.svg']) {
+      const image = await fetch(base + '/' + asset);
+      if (!image.ok || !image.headers.get('content-type')?.includes('image/svg+xml') ||
+          !(await image.text()).includes('<svg')) throw Error('Missing ' + asset);
+    }
     if (!page.headers.get('content-security-policy')?.includes('media-src ' + process.argv[1] + '/;'))
       throw Error('Missing playback policy');
     const license = await (await import('node:fs/promises')).readFile('/app/licenses/MPL-2.0.txt', 'utf8');
@@ -32,7 +37,7 @@ try {
     const health = await fetch(base + '/api/healthz');
     if (!health.ok || !(await health.json()).ok) throw Error('API proxy failed');
     const config = await (await fetch(base + '/api/config')).json();
-    if (config.version !== 'v8' || config.contentType !== 'video/webm' || config.width !== 256 || config.height !== 144)
+    if (config.version !== 'v9' || config.contentType !== 'video/webm' || config.width !== 256 || config.height !== 144)
       throw Error('Unexpected QR movie format');
   };
   for (let attempt = 0; ; attempt++) {

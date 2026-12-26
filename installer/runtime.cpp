@@ -31,7 +31,7 @@ bool busy(const fs::path& directory) {
         do {
             const auto exe=item.szExeFile;
             if(!_wcsicmp(exe,L"vrserver.exe") || !_wcsicmp(exe,L"vrcompositor.exe") ||
-               !_wcsicmp(exe,L"vrcoverlay.exe") ||
+               !_wcsicmp(exe,L"overlaysync.exe") || !_wcsicmp(exe,L"vrcoverlay.exe") ||
                (!_wcsicmp(exe,L"vrmonitor.exe") && thisMonitor(item.th32ProcessID,directory))) {
                 running=true;
                 break;
@@ -43,7 +43,7 @@ bool busy(const fs::path& directory) {
 }
 
 // Reject an unrelated directory even if a filename happens to match.
-bool valveBinary(const fs::path& file) {
+bool matchesBinary(const fs::path& file,const wchar_t* field,const wchar_t* expectedValue) {
     const auto size=GetFileVersionInfoSizeW(file.c_str(),nullptr);
     if(!size || size>1024*1024) return false;
     std::vector<BYTE> data(size);
@@ -61,14 +61,20 @@ bool valveBinary(const fs::path& file) {
             return VerQueryValueW(data.data(),query,reinterpret_cast<void**>(&value),&length) &&
                    length && !_wcsicmp(value,expected);
         };
-        if(matches(L"CompanyName",L"Valve Corporation") &&
+        if(matches(field,expectedValue) &&
            matches(L"OriginalFilename",file.filename().c_str())) return true;
     }
     return false;
 }
 
+bool valveBinary(const fs::path& file) {
+    return matchesBinary(file,L"CompanyName",L"Valve Corporation");
+}
+
 int wmain(int argc,wchar_t** argv) try {
     if(argc==3 && !wcscmp(argv[1],L"--busy")) return busy(argv[2])?2:0;
+    if(argc==3 && !wcscmp(argv[1],L"--previous"))
+        return matchesBinary(fs::path(argv[2])/L"vrcoverlay.exe",L"ProductName",L"VRCOverlay")?0:1;
     if(argc!=1) return 1;
     char runtime[4096]{};
     uint32_t needed{};

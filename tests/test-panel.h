@@ -24,9 +24,9 @@ struct Panel {
     }
     bool init(ID3D11Device* device,bool producer) {
         wchar_t id[33]{};
-        if(GetEnvironmentVariableW(L"VRCOVERLAY_TEST_SESSION",id,33)!=32 ||
+        if(GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_SESSION",id,33)!=32 ||
            wcsspn(id,L"0123456789abcdef")!=32) return false;
-        const auto name=std::wstring(L"Local\\VRCOverlay-TestPanel-")+id;
+        const auto name=std::wstring(L"Local\\OverlaySync-TestPanel-")+id;
         if(producer) {
             D3D11_TEXTURE2D_DESC d{};
             d.Width=side*2;

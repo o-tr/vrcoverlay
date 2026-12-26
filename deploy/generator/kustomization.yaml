@@ -3,12 +3,12 @@ kind: Kustomization
 resources:
   - deployment.yaml
 images:
-  - name: ghcr.io/o-tr/vrcoverlay-generator
+  - name: ghcr.io/o-tr/overlaysync-generator
     newTag: v0.8.0
-  - name: ghcr.io/o-tr/vrcoverlay-generator-web
+  - name: ghcr.io/o-tr/overlaysync-generator-web
     newTag: v0.8.0
 configMapGenerator:
-  - name: vrcoverlay-config
+  - name: overlaysync-config
     literals:
       - PUBLIC_ORIGIN=https://qr.example.org
       - S3_NORMAL_ENDPOINT=https://storage.example.org

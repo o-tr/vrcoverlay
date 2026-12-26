@@ -9,7 +9,7 @@ namespace test {
 inline bool isolatedRuntime(const wchar_t* host) noexcept {
     wchar_t exe[1024]{},root[1024]{},config[1024]{},runtime[1024]{},session[33]{};
     auto valid=[](DWORD n){return n && n<1024;};
-    if(GetEnvironmentVariableW(L"VRCOVERLAY_TEST_SESSION",session,33)!=32 ||
+    if(GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_SESSION",session,33)!=32 ||
        wcsspn(session,L"0123456789abcdef")!=32 ||
        !valid(GetModuleFileNameW(nullptr,exe,1024)) ||
        !valid(GetEnvironmentVariableW(L"VR_OVERLAY_TEST_ROOT",root,1024)) ||

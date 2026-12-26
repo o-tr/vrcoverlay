@@ -7,8 +7,8 @@
 AWS SDK のリージョンは `auto`、パス形式は `forcePathStyle: true` です。バックエンドが直接アップロードします。
 
 - S3 互換ストレージに専用バケットを用意します。バケットの作成やアクセス設定の変更はアプリから行いません。
-- 作成サーバーには `v8/` 以下の読み取り・書き込み・未完了の分割アップロードの中断を許可します。未作成オブジェクトの HEAD が 404 になる権限も必要です。Amazon S3 の場合は [HeadObject の権限](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html) を参照してください。403 やタイムアウトを未作成とは扱いません。
-- VRChat は公開 URL（例：`https://media.example.org/movies/v8/<SHA-256>.webm`）を直接読みます。このパスでは認証なしの GET・HEAD とバイト範囲の取得が必要です。書き込みと一覧取得は一般に公開しません。
+- 作成サーバーには `v9/` 以下の読み取り・書き込み・未完了の分割アップロードの中断を許可します。未作成オブジェクトの HEAD が 404 になる権限も必要です。Amazon S3 の場合は [HeadObject の権限](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html) を参照してください。403 やタイムアウトを未作成とは扱いません。
+- VRChat は公開 URL（例：`https://media.example.org/movies/v9/<SHA-256>.webm`）を直接読みます。このパスでは認証なしの GET・HEAD とバイト範囲の取得が必要です。書き込みと一覧取得は一般に公開しません。
 - 作成画面と API に独自のアカウント機能はありません。外部から利用させる場合は作成 API の利用者制限やレート制限をリバースプロキシ側で行ってください。
 
 プロジェクト直下で `.env.example` を `.env` にコピーし、接続先・バケット名・公開ベース URL の例を実環境の値に置き換えます。`S3_NORMAL_ACCESS_KEY` と `S3_NORMAL_SECRET_KEY` に専用の値を設定します。`.env` は Git と Docker のビルド対象から除外しています。作成側と Windows 側で `url-patterns.txt` を揃えてください。
@@ -43,17 +43,18 @@ npm run dev
 ## 生成と再利用
 
 1. `POST /api/jobs` に JSON で `{"url":"https://www.netflix.com/watch/81756595","seconds":8679}` を送ります。秒数は 1 から `MAX_SECONDS` までの整数です。サーバーが配信元から取得した秒数と 1 秒でも違う場合は `409 Conflict` と `error`、正しい `seconds`、`title` を返し、生成しません。画面には正しい長さが反映されます。内容を確認してからもう一度作成を押してください。
-2. キーは接頭辞 `v8/` と、上記の処理後の URL の SHA-256（小文字の 64 桁）と拡張子 `.webm` の連結です。長さを変えてもキーは変わりません。既存なら 200 で `movieUrl`、`seconds`、`reused: true` を返します。`seconds` を省略した場合は既存動画の取得のみ可能です。
+2. キーは接頭辞 `v9/` と、上記の処理後の URL の SHA-256（小文字の 64 桁）と拡張子 `.webm` の連結です。長さを変えてもキーは変わりません。既存なら 200 で `movieUrl`、`seconds`、`reused: true` を返します。`seconds` を省略した場合は既存動画の取得のみ可能です。
 3. 新規の場合は 202 と `key` を返します。`GET /api/jobs/<key>` で `queued`、`generating`、`uploading`、`ready` または `failed` を確認できます。Web 画面では作成中の URL に `#job=<key>` が付きます。再読み込みすると、そのキーで進捗の取得を再開します。完了・失敗・期限切れでキーは消えます。同時に同じ URL を送った場合も 1 回だけ生成します。同時に処理するジョブは 1 件、待ち行列は最大 8 件です。1 件の処理は最大 30 分、一時ファイルは 128 MiB 以内です。
 4. 生成が正常終了したファイルを S3 へ送信します。16 MiB を超えるデータは分割して送ります。[条件付き書き込み](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) を使い、保存後は HEAD で容量と `seconds` メタデータを照合します。作成用の一時ファイルは削除します。
 5. 完了後、作成状況は 15 分間保持します。再起動後や期限後も同じ作品 URL を送れば S3 の既存動画を利用できます。長さを誤って登録したときは、運用者が対象オブジェクトを確認したうえで差し替えてください。画面からの上書きはできません。
 
-## v8 動画と移行方法
+## v9 動画と移行方法
 
-**作成サーバーの API と Web はどちらも `v0.8.0` です。** 出力は引き続き `v8/<SHA-256>.webm` です。0.5.0 以降で作成した v8 動画と URL はそのまま使えます。v8 より前の動画を使っていた場合は作り直し、VRChat のプレイヤーに登録した URL を更新します。以前のオブジェクトは参照・変更しません。旧設定 `QR_MOVIE_FORMAT` は削除できます。
+作成サーバーの API・Web と視聴アプリを一緒に更新してください。出力は `v9/<SHA-256>.webm` です。v8 以前の動画は参照も上書きもしません。作品ごとに新しい動画を作成し、VRChat に登録した URL を変更してください。
 
 - 256×144、1 fps、VP8、音声トラックなし。Content-Type は `video/webm` です。利用する VRChat プレイヤーで再生とシークを確認してください。
-- 各 QR は 1 マス 2×2 px、誤り訂正レベル H です。中央には `V8:00094:https://…`（経過秒数は 5 桁）、四隅には `V8:A:XXXXXXXX`（左上から時計回りに A〜D、作品 URL の FNV-1a 32 ビット照合値を大文字の 16 進数 8 桁で表記）が入ります。四隅は固定で、中央だけが毎秒変わります。下端には時刻を表示しません。
+- 中央の QR は黒地に白、1 マス 2×2 px、誤り訂正レベル L です。`V9:00094:https://…` の形式で作品 URL と経過秒数を記録します。中央の下には OverlaySync のロゴを表示します。
+- 四隅は白い外枠と 8×8 マスの識別用パターンです。角の番号、向き、作品 URL の FNV-1a 32 ビット照合値を格納します。外枠の直線から画面の姿勢を測り、中央の QR の歪みを補正します。四隅だけで新しい作品を開くことはありません。
 - 視聴アプリは中央が隠れても四隅で位置を追跡し、再生中の時刻は最後の観測から最大 20 秒間推定します。シークや一時停止の検出には中央の QR が必要です。
 - 4×4 px のブロックに入る 16 通りの QR パターンを符号化します。キーフレームの間隔は 30 秒です。シーク表をファイルの先頭に書くため、圧縮済みのクラスタをメモリに保持します。
 
@@ -67,7 +68,7 @@ build/Release/anchor-board.exe --url $url --webm 8679 > movie.webm
 
 ## 配置とテスト
 
-[配置例](../deploy/generator) は 1 レプリカの Deployment（nginx と API の 2 コンテナ）と ClusterIP Service、ポート 3000（nginx の 8080 へ転送）、`/api/healthz`、一時作業用 `emptyDir` で構成します。実環境の値は非公開の overlay で設定します。同じ名前空間に `vrcoverlay-s3` Secret を別途用意し、`S3_NORMAL_ACCESS_KEY` と `S3_NORMAL_SECRET_KEY` を設定してください。GHCR の 2 つのイメージ（`vrcoverlay-generator` と `vrcoverlay-generator-web`）のタグは実際にビルドした版に合わせてください。
+[配置例](../deploy/generator) は 1 レプリカの Deployment（nginx と API の 2 コンテナ）と ClusterIP Service、ポート 3000（nginx の 8080 へ転送）、`/api/healthz`、一時作業用 `emptyDir` で構成します。実環境の値は非公開の overlay で設定します。同じ名前空間に `overlaysync-s3` Secret を別途用意し、`S3_NORMAL_ACCESS_KEY` と `S3_NORMAL_SECRET_KEY` を設定してください。GHCR の 2 つのイメージ（`overlaysync-generator` と `overlaysync-generator-web`）のタグは実際にビルドした版に合わせてください。
 
 ローカルでは Git の対象外の `deploy/local/kustomization.yaml` に以下を置けます。`deploy/local/config.env` に `PUBLIC_ORIGIN`（作成画面の HTTPS オリジン）と次の表の S3 の 3 項目を設定してください。認証情報はこのファイルに含めません。
 
@@ -77,7 +78,7 @@ kind: Kustomization
 resources:
   - ../generator
 configMapGenerator:
-  - name: vrcoverlay-config
+  - name: overlaysync-config
     behavior: merge
     envs:
       - config.env

@@ -120,7 +120,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const config = settings();
   const { server, stop } = app(config, storage());
   server.listen(config.port, config.host, () => {
-    console.log('VRCOverlay QR generator', config.origin || 'http://' + config.host + ':' + config.port);
+    console.log('OverlaySync QR generator', config.origin || 'http://' + config.host + ':' + config.port);
   });
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => {
     const timeout = setTimeout(() => server.closeAllConnections(), 8000).unref();

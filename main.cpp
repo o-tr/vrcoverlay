@@ -33,7 +33,8 @@ struct Overlay {
     vr::VROverlayHandle_t handle{};
     vr::IVRSystem* system=nullptr;
     com_ptr<IDXGIAdapter> adapter;
-    Texture texture;
+    Texture texture,noticeTexture;
+    PlaybackNotice currentNotice=PlaybackNotice::none;
 
     void check(vr::EVROverlayError error) {
         if(error) throw std::runtime_error(vr::VROverlay()->GetOverlayErrorNameFromEnum(error));
@@ -51,32 +52,50 @@ struct Overlay {
             check_hresult(dxgi->EnumAdapters(index,adapter.put()));
         }
         auto api=vr::VROverlay();
-        check(api->CreateOverlay("vrcoverlay.phase0","VRCOverlay",&handle));
+        check(api->CreateOverlay("overlaysync.phase0","OverlaySync",&handle));
         check(api->SetOverlayFlag(handle,vr::VROverlayFlags_IgnoreTextureAlpha,true));
     }
-    void visible(bool value) {
-        if(value==shown || (value&&!texture)) return;
-        auto api=vr::VROverlay();
-        check(value?api->ShowOverlay(handle):api->HideOverlay(handle));
-        shown=value;
+    void hide() {
+        if(shown) check(vr::VROverlay()->HideOverlay(handle));
+        shown=false;
+    }
+    static Texture surface(ID3D11Device* dev,UINT width,UINT height,const uint32_t* pixels=nullptr) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=width; d.Height=height;
+        d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+        d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.BindFlags=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        d.MiscFlags=D3D11_RESOURCE_MISC_SHARED;
+        D3D11_SUBRESOURCE_DATA data{pixels,width*4,0};
+        Texture result;
+        check_hresult(dev->CreateTexture2D(&d,pixels?&data:nullptr,result.put()));
+        return result;
     }
     void update(ID3D11Device* dev,ID3D11DeviceContext* ctx,ID3D11Texture2D* src,const D3D11_BOX& box) {
-        if(!texture) {
-            D3D11_TEXTURE2D_DESC d{};
-            d.Width=box.right-box.left; d.Height=box.bottom-box.top;
-            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
-            d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-            d.BindFlags=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            d.MiscFlags=D3D11_RESOURCE_MISC_SHARED;
-            check_hresult(dev->CreateTexture2D(&d,nullptr,texture.put()));
-        }
+        if(!texture) texture=surface(dev,box.right-box.left,box.bottom-box.top);
         ctx->CopySubresourceRegion(texture.get(),0,0,0,0,src,0,&box);
     }
-    void present(ID3D11DeviceContext* ctx) {
+    void submit(ID3D11DeviceContext* ctx,ID3D11Texture2D* image) {
         ctx->Flush();
-        vr::Texture_t t{texture.get(),vr::TextureType_DirectX,vr::ColorSpace_Gamma};
+        vr::Texture_t t{image,vr::TextureType_DirectX,vr::ColorSpace_Gamma};
         check(vr::VROverlay()->SetOverlayTexture(handle,&t));
-        visible(true);
+        if(!shown) check(vr::VROverlay()->ShowOverlay(handle));
+        shown=true;
+    }
+    void present(ID3D11DeviceContext* ctx) {
+        submit(ctx,texture.get());
+        noticeTexture=nullptr;
+        currentNotice=PlaybackNotice::none;
+    }
+    void notice(ID3D11Device* dev,ID3D11DeviceContext* ctx,PlaybackNotice value) {
+        // Never use a status card as a cached video frame or preview buffer.
+        if(currentNotice!=value) {
+            auto pixels=Preview::noticePixels(value);
+            if(pixels.empty()) {hide();return;}
+            noticeTexture=surface(dev,Preview::noticeWidth,Preview::noticeHeight,pixels.data());
+            currentNotice=value;
+        } else if(shown) return;
+        submit(ctx,noticeTexture.get());
     }
     ~Overlay() {
         if(handle) vr::VROverlay()->DestroyOverlay(handle);
@@ -168,6 +187,7 @@ struct WindowCapture {
 
 struct Player : WindowCapture {
     WebPlayer web;
+    ULONGLONG waitingSince{};
     ~Player(){close();}
 };
 
@@ -194,7 +214,8 @@ void openLogin(WebPlayer& web,HWND owner,const LoginService& service) {
     WNDCLASSW wc{};
     wc.lpfnWndProc=DefWindowProcW;
     wc.hInstance=GetModuleHandleW(nullptr);
-    wc.lpszClassName=L"VRCOverlayLogin";
+    wc.lpszClassName=L"OverlaySyncLogin";
+    wc.hIcon=LoadIconW(wc.hInstance,MAKEINTRESOURCEW(101));
     wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
     if(!RegisterClassW(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) throw_last_error();
     MONITORINFO monitor{sizeof(MONITORINFO)};
@@ -260,7 +281,7 @@ int wmain(int argc,wchar_t** argv) try {
     init_apartment(apartment_type::single_threaded);
     if(!GraphicsCaptureSession::IsSupported()) return 3;
     SizeInt32 size{960,540};
-    auto caption=L"VRCOverlay  |  F2  操作画面";
+    auto caption=L"OverlaySync  |  F2  操作画面";
     Preview preview;
     preview.create(caption,!noPreview && !probe ? &policy : nullptr);
     HWND wnd=preview.wnd;
@@ -301,12 +322,16 @@ int wmain(int argc,wchar_t** argv) try {
     ULONGLONG nextTitle=0,lastQr=start,nextHidden=0;
     bool quit=false,previewShown=true;
     auto closePlayer=[&] {
-        overlay.visible(false);
+        overlay.hide();
         player.reset();
         overlay.texture=nullptr;
         crop=Crop{};
         playingUrl.clear();
         fitPreview(wnd,{960,540});
+    };
+    auto showLoading=[&] {
+        preview.waitText(L"QR 認識済み　動画を読み込み中",false);
+        overlay.notice(dev.get(),ctx.get(),PlaybackNotice::loading);
     };
     while(IsWindow(wnd) && (!player || IsWindow(player->web.window))) {
         {
@@ -354,7 +379,7 @@ int wmain(int argc,wchar_t** argv) try {
                 login.reset();
                 if(!IsWindow(wnd)) break;
                 MessageBoxW(wnd,L"ログイン画面を開けませんでした。WebView2 の動作を確認してください。",
-                            L"VRCOverlay",MB_OK|MB_ICONERROR);
+                            L"OverlaySync",MB_OK|MB_ICONERROR);
             }
         }
         auto now=GetTickCount64();
@@ -367,6 +392,7 @@ int wmain(int argc,wchar_t** argv) try {
                 scenePid=pid;
             }
             ready=tracker.tick(ctx.get(),overlay.shown);
+            if(!ready) overlay.hide();
             const auto& url=tracker.url();
             if(ready && player && playingUrl!=url) closePlayer();
             if(player && player->web.needsInteraction()) {
@@ -374,11 +400,11 @@ int wmain(int argc,wchar_t** argv) try {
                 // the pool as well as the last texture so no login frame
                 // can enter the preview or be replayed on reacquisition.
                 if(player->source) {
-                    overlay.visible(false);
                     overlay.texture=nullptr;
                     player->close();
                     crop=Crop{};
                 }
+                player->waitingSince=now;
                 player->web.updateInteraction(wnd);
             }
             // Both deadlines start at the last matching QR, including a
@@ -391,7 +417,6 @@ int wmain(int argc,wchar_t** argv) try {
                 closePlayer();
             }
             if(player && player->web.qrMuted==ready) {
-                if(!ready) overlay.visible(false);
                 if(!player->web.muteForMissingQr(!ready)) {
                     std::wcout<<L"Closing player: WebView audio control unavailable"<<std::endl;
                     closePlayer();
@@ -401,38 +426,52 @@ int wmain(int argc,wchar_t** argv) try {
                     preview.waitText(L"QR を再検出するまで映像と音声をオフにしています",false);
                 }
             }
-            if(player && awaitingInput) {
-                preview.waitText(L"サイトでの操作待ちです。F2 で操作画面を表示・非表示にできます",false);
-            } else if(player && !player->source) {
-                player->capture(player->web.window,device);
-                size=player->size;
-                if(ready) preview.waitText(L"");
-                else preview.waitText(L"QR を再検出するまで映像と音声をオフにしています",false);
-            }
             if(!player) {
                 if(!ready) preview.waitText(tracker.waiting());
-                else if(!policy.allows(url)) preview.waitText(L"許可リストに一致しない再生URLです（url-patterns.txt）");
-                else if(login) preview.waitText(L"QR を検出しました。ログイン画面を閉じると再生を開始します");
-                else {
+                else if(!policy.allows(url)) {
+                    overlay.hide();
+                    preview.waitText(L"許可リストに一致しない再生URLです（url-patterns.txt）");
+                } else if(login) {
+                    overlay.notice(dev.get(),ctx.get(),PlaybackNotice::closeLogin);
+                    preview.waitText(L"QR を検出しました。ログイン画面を閉じると再生を開始します");
+                } else {
+                    // WebView creation pumps messages synchronously. Submit
+                    // the tracked card before starting the browser.
+                    showLoading();
+                    UpdateWindow(wnd);
                     std::wstring page(url.begin(),url.end());
                     auto nextPlayer=std::make_unique<Player>();
                     auto& web=nextPlayer->web;
                     web.contentSeconds=contentSeconds;
-                    if(page==localTest::page || page==L"https://qr.vrcoverlay.test/showcase.html")
+                    if(page==localTest::page || page==L"https://qr.overlaysync.test/showcase.html")
                         localTest::prepare(web,appDir);
                     std::wcout<<L"Opening QR player"<<std::endl;
-                    nextPlayer->capture(web.start(page),device);
+                    web.start(page);
                     player=std::move(nextPlayer);
-                    size=player->size;
                     playingUrl=url;
-                    openedAt=GetTickCount64();
-                    preview.waitText(L"");
+                    openedAt=player->waitingSince=GetTickCount64();
                     fitPreview(wnd,output);
                     continue;
                 }
+            } else {
+                player->web.sync(ready?tracker.playback():anchor::PlaybackTarget{});
+                if(!overlay.texture) {
+                    const auto notice=player->source ? PlaybackNotice::loading :
+                        player->web.beforeCapture(now-player->waitingSince);
+                    if(notice==PlaybackNotice::none) {
+                        player->capture(player->web.window,device);
+                        size=player->size;
+                    }
+                    // Keep the card until the first valid capture actually
+                    // replaces it, even if the frame pool is recreated first.
+                    if(notice==PlaybackNotice::none || notice==PlaybackNotice::loading) {
+                        if(ready) showLoading();
+                    } else {
+                        preview.waitText(L"サイトでの操作待ちです。F2 で操作画面を表示・非表示にできます",false);
+                        if(ready) overlay.notice(dev.get(),ctx.get(),notice);
+                    }
+                }
             }
-            if(!ready || !player) overlay.visible(false);
-            if(player) player->web.sync(ready?tracker.playback():anchor::PlaybackTarget{});
             if(now>=nextTitle) {
                 std::wstring sync=player && awaitingInput ? L"  サイトでの操作待ち" :
                                   player && player->web.direct ? player->web.syncStatus():L"";
@@ -495,7 +534,10 @@ int wmain(int argc,wchar_t** argv) try {
         // Keep the latest frame while hidden. Set the texture before
         // showing the overlay so the last pre-loss frame cannot flash.
         overlay.update(dev.get(),ctx.get(),src.get(),box);
-        if(ready) overlay.present(ctx.get());
+        if(ready) {
+            overlay.present(ctx.get());
+            if(!preview.waiting.empty()) preview.waitText(L"");
+        }
         if(probe && draw && now>=next) {
             stats.measure(dev.get(),ctx.get(),back.get(),out.Width,out.Height);
             next=now+300;

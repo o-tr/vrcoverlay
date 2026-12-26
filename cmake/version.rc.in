@@ -1,5 +1,9 @@
 #include <winver.h>
 
+#if @filetype@ == VFT_APP
+101 ICON "@CMAKE_CURRENT_SOURCE_DIR@/cmake/OverlaySync.ico"
+#endif
+
 1 VERSIONINFO
 FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
 PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
@@ -17,7 +21,7 @@ BEGIN
             VALUE "FileVersion", "@PROJECT_VERSION@"
             VALUE "InternalName", "@filename@"
             VALUE "OriginalFilename", "@original@"
-            VALUE "ProductName", "VRCOverlay"
+            VALUE "ProductName", "OverlaySync"
             VALUE "ProductVersion", "@PROJECT_VERSION@"
         END
     END

@@ -1,11 +1,12 @@
 #include "anchor.h"
+#include "fiducial.h"
 #include "url-policy.h"
 #include <BitMatrix.h>
 #include <qrcode/QRErrorCorrectionLevel.h>
 #include <qrcode/QRWriter.h>
 #include <algorithm>
-#include <cstdio>
 #include <stdexcept>
+#include <string_view>
 
 namespace anchor {
 
@@ -17,61 +18,59 @@ bool validDirect(const std::string& url) {
 
 // A checksum binds the four markers to the URL in the same image. It is
 // never resolved through a database and cannot authorize opening a page.
-static uint32_t checksumValue(const std::string& url) {
+uint32_t boardChecksum(const std::string& url) {
     uint32_t value=2166136261u;
     for(unsigned char c:url) value=(value^c)*16777619u;
     return value;
 }
 
-std::string boardChecksum(const std::string& url) {
-    char hex[9];
-    std::snprintf(hex,sizeof hex,"%08X",static_cast<unsigned>(checksumValue(url)));
-    return hex;
-}
-
 static void drawQR(std::vector<uint8_t>& pixels,const ZXing::BitMatrix& qr,int x,int y) {
     for(int row=0;row<qr.height();++row) for(int col=0;col<qr.width();++col)
-        if(qr.get(col,row)) for(int i=0;i<markerModule;++i)
-            std::fill_n(pixels.data()+(y+row*markerModule+i)*frameW+x+col*markerModule,markerModule,uint8_t(0));
+        for(int i=0;i<markerModule;++i)
+            std::fill_n(pixels.data()+(y+row*markerModule+i)*frameW+x+col*markerModule,markerModule,uint8_t(qr.get(col,row)?255:0));
 }
 
-static void drawMarker(std::vector<uint8_t>& pixels,int corner,const std::string& text) {
-    const auto qr=ZXing::QRCode::Writer().setErrorCorrectionLevel(ZXing::QRCode::ErrorCorrectionLevel::High)
-        .setVersion(2).setMaskPattern(3).setMargin(0).encode(text,0,0);
-    if(qr.width()!=25 || qr.height()!=25) throw std::runtime_error("QR size mismatch");
-    const int x=corner==1||corner==2 ? frameW-markerMargin-markerSide : markerMargin;
-    const int y=corner>=2 ? frameH-markerBottom-markerSide : markerTop;
-    drawQR(pixels,qr,x,y);
-}
-
-static void drawCenter(std::vector<uint8_t>& pixels,const std::string& text) {
+static int drawCenter(std::vector<uint8_t>& pixels,const std::string& text) {
     const auto center=ZXing::QRCode::Writer().setMaskPattern(3)
-        .setErrorCorrectionLevel(ZXing::QRCode::ErrorCorrectionLevel::High)
+        .setErrorCorrectionLevel(ZXing::QRCode::ErrorCorrectionLevel::Low)
         .setMargin(0).encode(text,0,0);
     const int n=center.width();
-    if(n!=center.height() || n<21 || n>57) throw std::runtime_error("QR size mismatch");
+    if(n!=center.height() || n<21 || n>maxClockModules) throw std::runtime_error("QR size mismatch");
     // A QR side is odd. Round its origin down to the 2 px grid used by VP8.
-    constexpr int middle=(markerTop+frameH-markerBottom)/2;
     const int half=n*markerModule/2;
-    drawQR(pixels,center,(frameW/2-half)&~1,(middle-half)&~1);
+    drawQR(pixels,center,(frameW/2-half)&~1,(clockCenter-half)&~1);
+    return n;
 }
 
-DirectMovie::DirectMovie(const std::string& url):background(frameW*frameH,255) {
+DirectMovie::DirectMovie(const std::string& url):background(frameW*frameH,0) {
     if(!validDirect(url)) throw std::invalid_argument("Invalid QR movie URL");
     const auto id=boardChecksum(url);
-    for(int i=0;i<4;++i) drawMarker(background,i,qrPrefix+std::string(1,char('A'+i))+":"+id);
+    for(int i=0;i<4;++i) fiducial::draw(background,i,id);
     // Lowercase https:// forces byte mode. Version, length, mask and padding
     // stay fixed. QR parity and interleaving are linear over XOR, so the
     // independent changes for five decimal digits combine exactly.
     static_assert(markerModule==2 && frameW%2==0 && frameH%2==0 && sizeof(qrPrefix)==4);
     std::string text=std::string(qrPrefix)+"00000:"+url;
-    const auto corners=background;
-    drawCenter(background,text);
+    const auto modules=drawCenter(background,text);
+    // Center the wordmark in the space below the clock. The columns
+    // beneath the tracking markers remain black at every QR version.
+    constexpr std::string_view logo=
+#include "generator/shared/movie-footer.inc"
+    ;
+    constexpr int rows=7,cols=int(logo.size())/rows;
+    constexpr int left=(frameW/2-cols)&~1;
+    static_assert(logo.size()==rows*cols && left>=markerMargin+markerSide+4*markerModule);
+    const int bottom=clockCenter-1+modules;
+    const int top=std::max(bottom+4*markerModule,((bottom+frameH-2*rows)/2)&~1);
+    for(size_t i=0;i<logo.size();++i) if(logo[i]=='#') {
+        auto p=background.data()+(top+(i/cols)*2)*frameW+left+(i%cols)*2;
+        p[0]=p[1]=p[frameW]=p[frameW+1]=255;
+    }
     std::vector<uint8_t> variant;
     for(int place=0;place<5;++place) {
         for(int digit=1;digit<=9;++digit) {
             text[7-place]=char('0'+digit);
-            variant=corners;
+            variant=background;
             drawCenter(variant,text);
             for(int y=0;y<frameH;y+=2) for(int x=0;x<frameW;x+=2) {
                 const int at=y*frameW+x;

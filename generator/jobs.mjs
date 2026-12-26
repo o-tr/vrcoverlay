@@ -7,7 +7,7 @@ import { movieFormat } from './movie-format.mjs';
 import { clock, playbackUrl } from './shared/format.mjs';
 
 const MB = 1024 * 1024;
-const partPrefix = 'vrc-' + movieFormat.cacheNamespace + '-';
+const partPrefix = 'overlaysync-' + movieFormat.cacheNamespace + '-';
 const minute = 60_000;
 
 export class RequestError extends Error {

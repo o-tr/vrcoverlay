@@ -31,7 +31,7 @@ $env:VR_LOG_PATH=$lab
     ConvertTo-Json | Set-Content -LiteralPath $env:VR_PATHREG_OVERRIDE -Encoding utf8NoBOM
 $probe=& "$buildRoot/Release/steamvr-path.exe"
 if($LASTEXITCODE -or $probe -ne $bin){throw 'The OpenVR test path is not isolated'}
-& "$cache/inno/ISCC.exe" /Q /DFixture "/DProductVersion=$version" "/DBuild=$buildRoot" "/DTools=$cache" "/DDist=$lab" "$PSScriptRoot/VRCOverlay.iss"
+& "$cache/inno/ISCC.exe" /Q /DFixture "/DProductVersion=$version" "/DBuild=$buildRoot" "/DTools=$cache" "/DDist=$lab" "$PSScriptRoot/OverlaySync.iss"
 if($LASTEXITCODE){throw 'Fixture compilation failed'}
 $setup=Join-Path $lab 'Fixture.exe'
 
@@ -59,15 +59,15 @@ function Assert-Absent([string]$Path) {
     if(Test-Path -LiteralPath $Path){throw "Unexpected file at $Path"}
 }
 function Assert-Payload {
-    foreach($name in 'vrcoverlay.exe','openvr_api.dll','OpenVR-LICENSE.txt','WebView2-LICENSE.txt','ZXing-LICENSE.txt','ZXing-NOTICES.txt','README.md'){
-        Assert-Same "$viewer/$name" "$buildRoot/VRCOverlay/$name"
+    foreach($name in 'overlaysync.exe','openvr_api.dll','OpenVR-LICENSE.txt','WebView2-LICENSE.txt','ZXing-LICENSE.txt','ZXing-NOTICES.txt','README.md'){
+        Assert-Same "$viewer/$name" "$buildRoot/OverlaySync/$name"
     }
     Assert-Same "$viewer/steamvr-path.exe" "$buildRoot/Release/steamvr-path.exe"
     Assert-Same "$viewer/MPL-2.0.txt" "$project/LICENSE"
     Assert-Same "$viewer/ReShade-LICENSE.txt" "$cache/ReShade-LICENSE.txt"
     Assert-Same "$bin/ReShade.ini" "$PSScriptRoot/ReShade.ini"
     Assert-Same "$bin/dxgi.dll" "$cache/ReShade64.dll"
-    Assert-Same "$bin/VRCOverlay.addon64" "$buildRoot/Release/VRCOverlay.addon64"
+    Assert-Same "$bin/OverlaySync.addon64" "$buildRoot/Release/OverlaySync.addon64"
     Assert-Absent "$viewer/driver_sweep.dll"
     Assert-Absent "$viewer/dxgi.dll"
     Assert-Absent "$bin/driver_sweep.dll"
@@ -77,7 +77,7 @@ function Assert-Payload {
 Invoke-Fixture 'no-consent' -DeclineMPL -DeclineReShade
 Invoke-Fixture 'mpl-only' -DeclineReShade
 Invoke-Fixture 'reshade-only' -DeclineMPL
-foreach($item in "$bin/dxgi.dll","$bin/VRCOverlay.addon64","$bin/ReShade.ini",$viewer){
+foreach($item in "$bin/dxgi.dll","$bin/OverlaySync.addon64","$bin/ReShade.ini",$viewer){
     Assert-Absent $item
 }
 $foreign=Join-Path $lab 'foreign.txt'
@@ -85,13 +85,28 @@ $foreign=Join-Path $lab 'foreign.txt'
 Copy-Item -LiteralPath $foreign -Destination "$bin/dxgi.dll"
 Invoke-Fixture 'foreign-runtime' -Conflict
 Assert-Same "$bin/dxgi.dll" $foreign
-Assert-Absent "$viewer/vrcoverlay.exe"
+Assert-Absent "$viewer/overlaysync.exe"
 Move-Item -LiteralPath "$bin/dxgi.dll" -Destination "$lab/foreign-runtime.txt"
 Invoke-Fixture 'install'
 Assert-Payload
 Assert-Same "$viewer/url-patterns.txt" "$project/url-patterns.txt"
+# Simulate an earlier installation. A matching name alone is never ownership.
+Copy-Item -LiteralPath $foreign -Destination "$bin/VRCOverlay.addon64"
+Invoke-Fixture 'foreign-previous-addon' -Conflict
+Assert-Same "$bin/VRCOverlay.addon64" $foreign
+Move-Item -LiteralPath "$bin/VRCOverlay.addon64" -Destination "$lab/foreign-previous-addon.txt"
+Rename-Item -LiteralPath "$bin/OverlaySync.addon64" -NewName 'VRCOverlay.addon64'
+$oldManifest=@('[Installed]',"Bin=$bin")
+foreach($name in 'VRCOverlay.addon64','dxgi.dll','ReShade.ini'){
+    $oldManifest+="$name=$((Get-FileHash -LiteralPath "$bin/$name").Hash)"
+}
+Set-Content -LiteralPath "$viewer/steamvr.ini" -Value $oldManifest -Encoding unicode
+Invoke-Fixture 'rename-upgrade'
+Assert-Payload
+Assert-Absent "$bin/VRCOverlay.addon64"
+if([IO.File]::ReadAllText("$viewer/steamvr.ini").Contains('VRCOverlay.addon64')){throw 'Stale add-on entry'}
 Invoke-Fixture 'uninstall' -Remove
-foreach($item in "$bin/dxgi.dll","$bin/VRCOverlay.addon64","$bin/ReShade.ini","$viewer/vrcoverlay.exe","$viewer/url-patterns.txt"){
+foreach($item in "$bin/dxgi.dll","$bin/OverlaySync.addon64","$bin/ReShade.ini","$viewer/overlaysync.exe","$viewer/url-patterns.txt"){
     Assert-Absent $item
 }
 Assert-Absent "$viewer/steamvr.ini"
@@ -104,11 +119,11 @@ Assert-Payload
 Invoke-Fixture 'repair'
 Assert-Payload
 Assert-Same "$viewer/url-patterns.txt" $foreign
-Copy-Item -LiteralPath $foreign -Destination "$bin/VRCOverlay.addon64" -Force
+Copy-Item -LiteralPath $foreign -Destination "$bin/OverlaySync.addon64" -Force
 Invoke-Fixture 'foreign-addon' -Conflict
-Assert-Same "$bin/VRCOverlay.addon64" $foreign
+Assert-Same "$bin/OverlaySync.addon64" $foreign
 Invoke-Fixture 'preserve-changes' -Remove
-Assert-Same "$bin/VRCOverlay.addon64" $foreign
+Assert-Same "$bin/OverlaySync.addon64" $foreign
 Assert-Same "$viewer/url-patterns.txt" $foreign
 Assert-Absent "$bin/dxgi.dll"
 Assert-Absent "$bin/ReShade.ini"

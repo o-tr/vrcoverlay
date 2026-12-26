@@ -71,7 +71,7 @@ struct Channel {
         mapping=nullptr;
     }
     bool connect(DWORD viewer,bool create) {
-        const auto name=std::wstring(L"Local\\VRCOverlay.Scene.2.")+std::to_wstring(viewer);
+        const auto name=std::wstring(L"Local\\OverlaySync.Scene.2.")+std::to_wstring(viewer);
         if(create) {
             mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Shared),name.c_str());
             if(mapping && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -105,7 +105,7 @@ struct Channel {
     std::wstring textureName(LONG version) const {
         wchar_t id[40]{};
         StringFromGUID2(signal->id,id,40);
-        return std::wstring(L"Local\\VRCOverlay.")+id+L"."+std::to_wstring(version);
+        return std::wstring(L"Local\\OverlaySync.")+id+L"."+std::to_wstring(version);
     }
 };
 

@@ -4,10 +4,10 @@ Add-Type -AssemblyName System.Windows.Forms
 $env:PATH="$Sdk;$env:PATH"
 Add-Type -Path "$Sdk\Microsoft.Web.WebView2.Core.dll"
 Add-Type -Path "$Sdk\Microsoft.Web.WebView2.WinForms.dll"
-$dir=(Join-Path $env:LOCALAPPDATA "VRCOverlay/WebView2")
+$dir=(Join-Path $env:LOCALAPPDATA "OverlaySync/WebView2")
 if($Demo){$dir=Join-Path $PSScriptRoot "../build/webview-demo"}
 $form=[System.Windows.Forms.Form]::new()
-$form.Text="VRCOverlay | Netflix | WebView2"
+$form.Text="OverlaySync | Netflix | WebView2"
 $form.ClientSize=[System.Drawing.Size]::new(1152,648)
 $view=[Microsoft.Web.WebView2.WinForms.WebView2]::new()
 $view.CreationProperties=[Microsoft.Web.WebView2.WinForms.CoreWebView2CreationProperties]::new()
@@ -32,14 +32,14 @@ try {
     $core=$view.CoreWebView2
     $core.Environment.BrowserVersionString
     if($Demo) {
-        $form.Text="VRCOverlay | WebView2 | RGB"
+        $form.Text="OverlaySync | WebView2 | RGB"
         $core.Navigate(([uri](Join-Path $PSScriptRoot "index.html")).AbsoluteUri)
     } else {
         $mode=if($UseGpu){"Default"}else{"GPU off"}
         $core.add_SourceChanged({param($sender,$eventArgs)
             $uri=[uri]$sender.Source
             $status=if($uri.Host -ne "www.netflix.com"){"External"}elseif($uri.AbsolutePath -match "/login"){"Login"}elseif($uri.AbsolutePath -match "/watch/"){"Watch"}else{"Loaded"}
-            $form.Text="VRCOverlay | Netflix | WebView2 | $mode | $status"
+            $form.Text="OverlaySync | Netflix | WebView2 | $mode | $status"
         })
         $core.Navigate('https://www.netflix.com/')
     }

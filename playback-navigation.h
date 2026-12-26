@@ -11,7 +11,7 @@ class PlaybackNavigation {
     std::wstring root;
     uint64_t navigationId{},due{},retryAfter{},revision{},nextHomeCheck{};
     bool loading=false,login=false,visitedLogin=false,returned=false,playerDocument=false,refreshed=false;
-    bool openedPlayer=false;
+    bool openedPlayer=false,documentReady=false;
     // Survive the short gap in clock observations during a QR seek.
     // A new watch document has its own script and Media Session handlers.
     struct Postplay {
@@ -88,6 +88,8 @@ public:
           site(service?service->controlsFor(url):PlaybackSite::standard),
           entry(site==PlaybackSite::prime?url+L"?autoplay=1":url) {}
     bool signingIn() const {return login;}
+    bool returningToPlayer() const {return login && (due || pending==Page::target);}
+    bool hasDocument() const {return documentReady && !loading;}
     bool atPlayer() const {return !login && !loading && pending==Page::target;}
     uint64_t playerRevision() const {return atPlayer()?revision:0;}
     void clearPostplay() {
@@ -145,6 +147,7 @@ public:
     void completed(uint64_t id,bool success,std::wstring_view uri,uint64_t now) {
         if(id!=navigationId) return;
         loading=false;
+        documentReady=true; // A failed navigation also has a browser error page.
         if(success) playerDocument=destination==Page::target;
         const auto page=success?classify(uri):Page::other;
         if(page==Page::target) openedPlayer=true;

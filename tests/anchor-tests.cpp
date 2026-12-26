@@ -1,4 +1,5 @@
 #include "anchor.h"
+#include "fiducial.h"
 #include "scene-bounds.h"
 #include "scene-input.h"
 #include "playback-clock.h"
@@ -20,7 +21,7 @@ void require(bool condition,const char* message) {
     if(!condition) throw std::runtime_error(message);
 }
 
-// Projected V8 corners from two independent 1600x1600 SteamVR measurements.
+// Projected marker corners from two independent 1600x1600 SteamVR measurements.
 // Per-eye homographies fit 16 measured points (396 px markers inset by 72
 // on the 1920x1080 board, under 1 px residual). Evaluate them at 375 px
 // markers inset by 60 horizontally, 105 at the top and 165 at the bottom.
@@ -61,23 +62,51 @@ void markerPayloads() {
     directFrame(frame,page,94);
     directFrame(other,"https://www.netflix.com/watch/123",94);
     constexpr int w=frameW,h=frameH;
-    const auto raw=ZXing::ReadBarcodes({frame.data(),w,h,ZXing::ImageFormat::Lum,w},
-        ZXing::ReaderOptions().setFormats(ZXing::BarcodeFormat::QRCode));
-    int centers=0, mask=0;
-    for(const auto& code:raw) {
-        if(!code.isValid()) continue;
-        auto text=code.text();
-        if(text=="V8:00094:"+page) {
-            const auto& pos=code.position();
-            require(std::abs(pos[0].x+pos[2].x-w)<4 && std::abs(pos[0].y+pos[2].y-(h-markerBottom+markerTop))<4,
-                    "URL must be centered");
-            ++centers;
-        } else {
-            for(int i=0;i<4;++i) if(text=="V8:"+std::string(1,char('A'+i))+":"+boardChecksum(page))
-                mask|=1<<i;
-        }
+    auto inverted=frame;
+    for(auto& p:inverted) p=255-p;
+    const auto raw=ZXing::ReadBarcodes({inverted.data(),w,h,ZXing::ImageFormat::Lum,w},
+        ZXing::ReaderOptions().setFormats(ZXing::BarcodeFormat::QRCode).setTryInvert(false));
+    require(raw.size()==1 && raw.front().text()=="V9:00094:"+page,"Expected only the center clock QR");
+    const auto& pos=raw.front().position();
+    require(std::abs(pos[0].x+pos[2].x-w)<4 && std::abs(pos[0].y+pos[2].y-2*clockCenter)<4,
+            "URL must be centered");
+    unsigned mask=0;
+    auto corners=fiducial::find(frame.data(),w,h,w);
+    for(auto& tag:corners) {
+        require(tag.checksum==boardChecksum(page) && tag.second==-1 && tag.url.empty(),"Wrong marker payload");
+        mask|=1u<<tag.corner;
     }
-    require(centers==1 && mask==15 && raw.size()==5,"Expected a center clock and four static markers");
+    require(corners.size()==4 && mask==15,"Expected four static corner frames");
+    auto moving=scanCorners(frame.data(),w,h,w,page);
+    require(moving.size()==4 && std::all_of(moving.begin(),moving.end(),[&](const Tag& tag) {
+        return tag.url==page && tag.second==-1;
+    }),"Marker-only reacquisition read the clock");
+    require(scanCorners(other.data(),w,h,w,page).empty(),"Marker-only reacquisition changed boards");
+    auto dim=frame;
+    for(auto& p:dim) p/=4;
+    require(scanCorners(dim.data(),w,h,w,page).size()==4,"Dim board lost between QR polls");
+    auto damaged=frame;
+    auto flipCell=[&](int x) {
+        const int left=markerMargin+fiducial::offset(x);
+        const int top=markerTop+fiducial::offset(0);
+        for(int row=0;row<fiducial::cell;++row) for(int col=0;col<fiducial::cell;++col)
+            damaged[(top+row)*w+left+col]^=255;
+    };
+    flipCell(0);
+    require(scanCorners(damaged.data(),w,h,w,page).size()==4,"One damaged cell lost a corner");
+    flipCell(2);
+    require(scanCorners(damaged.data(),w,h,w,page).size()==3,"Double error in one word accepted");
+    int rw=w,rh=h;
+    auto rotated=frame;
+    for(int turn=1;turn<=3;++turn) {
+        std::vector<uint8_t> next(rotated.size());
+        for(int y=0;y<rh;++y) for(int x=0;x<rw;++x) next[x*rh+rh-1-y]=rotated[y*rw+x];
+        rotated.swap(next);
+        std::swap(rw,rh);
+        const auto rolled=decode(rotated.data(),rw,rh,rw);
+        require(rolled.size()==4 && rolled.front().url==page && rolled.front().second==94,
+                "Quarter turn lost the clock or a corner");
+    }
     auto hidden=frame;
     for(int row=0;row<h;++row) {
         std::fill_n(hidden.data()+row*w+60,w-120,255);
@@ -190,13 +219,13 @@ void urlLengths() {
             require(frame.size()==256*144,"Unexpected movie dimensions");
             // Compare each pixel of the optimized clock to an independently encoded symbol.
             char prefix[10];
-            std::snprintf(prefix,sizeof prefix,"V8:%05d:",second);
+            std::snprintf(prefix,sizeof prefix,"V9:%05d:",second);
             const auto qr=ZXing::QRCode::Writer().setMaskPattern(3)
-                .setErrorCorrectionLevel(ZXing::QRCode::ErrorCorrectionLevel::High)
+                .setErrorCorrectionLevel(ZXing::QRCode::ErrorCorrectionLevel::Low)
                 .setMargin(0).encode(prefix+page,0,0);
-            const int n=qr.width(),left=128-n-1,top=68-n-1;
+            const int n=qr.width(),left=128-n-1,top=clockCenter-n-1;
             for(int y=0;y<2*n;++y) for(int x=0;x<2*n;++x)
-                require(frame[(top+y)*frameW+left+x]==(qr.get(x/2,y/2)?0:255),
+                require(frame[(top+y)*frameW+left+x]==(qr.get(x/2,y/2)?255:0),
                         "Clock digit changes differ from a fresh QR");
         }
         auto tags=decode(frame.data(),frameW,frameH,frameW);
@@ -206,6 +235,16 @@ void urlLengths() {
 }
 
 void playbackClock() {
+    PlaybackClock sparse;
+    sparse.read(10,1000);
+    sparse.read(11,1900);
+    sparse.read(11,2800);
+    require(sparse.target(2800).motion!=Motion::paused,"One repeated poll paused playback");
+    sparse.read(11,3700);
+    require(sparse.target(3700).motion==Motion::paused,"Sparse polls failed to detect a pause");
+    sparse.read(12,4600);
+    require(sparse.target(4600).motion==Motion::running,"Sparse polls failed to detect a resume");
+
     PlaybackClock stopped;
     stopped.read(11,1900);
     stopped.read(12,2000);
@@ -417,7 +456,7 @@ void playerOverlay() {
     cam.width=1600;cam.height=900;cam.top=-.5625;cam.bottom=.5625;
     const Transform head{{.3,1.6,.2},{cos(.2),0,-sin(.2)},{0,1,0},{sin(.2),0,cos(.2)}};
     for(const PlayerUi& ui:{PlayerUi{"dimmed",.75,0,0,0,0},{"very dark",.88,0,0,0,0},{"grey veil",.8,128,0,0,0},
-                            {"controls",.5,0,.14,.09,0},{"button",.5,0,0,0,.20},{"everything",.75,0,.14,.09,.15}}) {
+                            {"controls",.5,0,.14,.09,0},{"dark controls",.75,0,.14,.09,0}}) {
         const auto covered=cover(clean,ui);
         std::vector<uint32_t> image(W*H,0xff000000u);
         for(int y=0;y<H;++y) for(int x=0;x<W;++x)
@@ -785,11 +824,11 @@ int main(int argc,char** argv) try {
                 require(tag.url==url && tag.second==start+i*step,"Wrong URL or timestamp");
                 const auto center=layout.center(tag.corner);
                 const auto a=tag.pixels[0],b=tag.pixels[2];
-                require(std::abs((a.x+b.x)*W/(2*w)-center.x)<5 && std::abs((a.y+b.y)*H/(2*h)-center.y)<5,"Wrong QR quadrant");
+                require(std::abs((a.x+b.x)*W/(2*w)-center.x)<5 && std::abs((a.y+b.y)*H/(2*h)-center.y)<5,"Wrong marker quadrant");
             }
         }
         require(std::getchar()==EOF,"Unexpected extra frames");
-        std::cout<<n*5<<" QR verified, t="<<start<<".."<<(start+step*(n-1))<<std::endl;
+        std::cout<<n<<" QR clocks and "<<n*4<<" markers verified, t="<<start<<".."<<(start+step*(n-1))<<std::endl;
         return 0;
     }
     if(argc!=1) return 2;
@@ -825,7 +864,7 @@ int main(int argc,char** argv) try {
             auto raw=render(c,target,boardPixels);
             obs[e]=decode(raw.data(),c.width,c.height,c.width);
             std::cout<<"eye="<<e<<" decoded="<<obs[e].size()<<std::endl;
-            require(obs[e].size()>=3,"too few decoded QR codes");
+            require(obs[e].size()>=3,"too few decoded markers");
         }
         auto result=solve(cams,obs);
         require(result.has_value(),"no stereo pose");

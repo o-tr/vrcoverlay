@@ -140,20 +140,20 @@ public:
     EVRInitError Activate(uint32_t index) override {
         if(display.open()) return VRInitError_Driver_Failed;
         wchar_t session[33]{};
-        if(GetEnvironmentVariableW(L"VRCOVERLAY_TEST_SESSION",session,33)!=32)
+        if(GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_SESSION",session,33)!=32)
             return VRInitError_Driver_Failed;
-        begin=CreateEventW(nullptr,TRUE,FALSE,(std::wstring(L"Local\\VRCOverlay-Sweep-")+session).c_str());
+        begin=CreateEventW(nullptr,TRUE,FALSE,(std::wstring(L"Local\\OverlaySync-Sweep-")+session).c_str());
         if(!begin) return VRInitError_Driver_Failed;
-        if(GetEnvironmentVariableW(L"VRCOVERLAY_TEST_DYNAMIC",nullptr,0)) {
-            resolution=CreateEventW(nullptr,TRUE,FALSE,(std::wstring(L"Local\\VRCOverlay-Resolution-")+session).c_str());
+        if(GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_DYNAMIC",nullptr,0)) {
+            resolution=CreateEventW(nullptr,TRUE,FALSE,(std::wstring(L"Local\\OverlaySync-Resolution-")+session).c_str());
             if(!resolution) return VRInitError_Driver_Failed;
         }
-        offAxis=GetEnvironmentVariableW(L"VRCOVERLAY_TEST_OFF_AXIS",nullptr,0)!=0;
+        offAxis=GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_OFF_AXIS",nullptr,0)!=0;
         auto props=VRProperties();
         auto handle=props->TrackedDeviceToPropertyContainer(index);
-        props->SetStringProperty(handle,Prop_ModelNumber_String,"VRCOverlay Test HMD");
-        props->SetStringProperty(handle,Prop_SerialNumber_String,"VRCOverlay-Null-Sweep");
-        props->SetStringProperty(handle,Prop_ManufacturerName_String,"VRCOverlay");
+        props->SetStringProperty(handle,Prop_ModelNumber_String,"OverlaySync Test HMD");
+        props->SetStringProperty(handle,Prop_SerialNumber_String,"OverlaySync-Null-Sweep");
+        props->SetStringProperty(handle,Prop_ManufacturerName_String,"OverlaySync");
         props->SetFloatProperty(handle,Prop_UserIpdMeters_Float,offAxis?.069f:.064f);
         props->SetFloatProperty(handle,Prop_UserHeadToEyeDepthMeters_Float,0);
         props->SetFloatProperty(handle,Prop_DisplayFrequency_Float,float(fps));
@@ -260,7 +260,7 @@ public:
     void GetRecommendedRenderTargetSize(uint32_t* w,uint32_t* h) override {
         *w=*h=1024;
         wchar_t size[32]{};
-        const auto n=GetEnvironmentVariableW(L"VRCOVERLAY_TEST_RECOMMENDED",size,32);
+        const auto n=GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_RECOMMENDED",size,32);
         unsigned width{},height{};
         if(n && n<32 && swscanf_s(size,L"%ux%u",&width,&height)==2 &&
            width>=512 && width<=4096 && height>=512 && height<=4096) {
@@ -290,7 +290,7 @@ public:
     EVRInitError Init(IVRDriverContext* context) override {
         if(!test::isolatedRuntime(L"vrserver.exe")) return VRInitError_Driver_Failed;
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
-        return VRServerDriverHost()->TrackedDeviceAdded("VRCOverlay-Null-Sweep",TrackedDeviceClass_HMD,&hmd)?
+        return VRServerDriverHost()->TrackedDeviceAdded("OverlaySync-Null-Sweep",TrackedDeviceClass_HMD,&hmd)?
             VRInitError_None:VRInitError_Driver_Failed;
     }
     void Cleanup() override { hmd.Deactivate(); VR_CLEANUP_SERVER_DRIVER_CONTEXT(); }

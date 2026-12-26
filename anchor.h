@@ -14,7 +14,9 @@ namespace anchor {
 constexpr int W=1920,H=1080;
 // Native WebM frame. The logical board above is independent of the HMD render size.
 constexpr int frameW=256,frameH=144;
-constexpr char qrPrefix[]="V8:";
+constexpr int clockCenter=frameH/2;
+constexpr int maxClockModules=41;
+constexpr char qrPrefix[]="V9:";
 struct V2 { double x{},y{}; };
 struct V3 {
     double x{},y{},z{};
@@ -65,7 +67,7 @@ struct Layout {
         return {marker==1||marker==2?W-left:left,marker>=2?bottom:top};
     }
 };
-constexpr int markerModule=2,markerMargin=8,markerTop=14,markerBottom=22,markerSide=25*markerModule;
+constexpr int markerModule=2,markerMargin=8,markerTop=14,markerBottom=22,markerSide=50;
 constexpr double boardScale=double(W)/frameW;
 static_assert(W*frameH==H*frameW);
 constexpr Layout layout{
@@ -83,7 +85,7 @@ struct Tag {
     int corner{},second{-1};
     std::array<V2,4> pixels{};
     std::string url; // empty if the center is temporarily hidden
-    std::string checksum;
+    uint32_t checksum{};
 };
 using Tags=std::vector<Tag>;
 using Observations=std::array<Tags,2>;
@@ -96,7 +98,7 @@ struct Estimate {
 };
 
 bool validDirect(const std::string& url);
-std::string boardChecksum(const std::string& url);
+uint32_t boardChecksum(const std::string& url);
 class DirectMovie {
     std::vector<uint8_t> background;
     // Changed 2x2 module offsets for each decimal place in the center QR.
@@ -114,7 +116,7 @@ Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string
 // Stretch the local contrast, for a board dimmed by a player's own overlay.
 std::vector<uint8_t> boostContrast(const uint8_t* lum,int width,int height,int stride);
 struct Region { int x{},y{},width{},height{}; };
-// Decode, and try again with more contrast unless all five codes were read.
+// Retry with more contrast unless the center QR and all four markers were read.
 // A region is searched first; the whole image follows if it has under two.
 Tags decodeDimmed(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl={},
                   std::optional<Region> region={},int* centerOnly=nullptr);
@@ -122,6 +124,8 @@ Tags decodeDimmed(const uint8_t* lum,int width,int height,int stride,const std::
 // matching corner codes are returned, never a new URL or a clock reading.
 Tags readCorners(const uint8_t* lum,int stride,const Camera& view,const Transform& head,
                  const Pose& world,const std::string& lockedUrl);
+// Recover a moved board between clock polls without decoding the center QR.
+Tags scanCorners(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl);
 std::optional<Estimate> solve(const Stereo& cameras,const Observations& observations,
                               double fallbackWidth=0);
 // Keep rays in the standing space of each capture. Samples from different

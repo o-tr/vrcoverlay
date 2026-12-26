@@ -68,7 +68,7 @@ bool acceptsScene(unsigned pid) {
     if(std::string_view(key)=="steam.app.438100" || !_stricmp(key,"system.generated.vrchat.exe")) return true;
     if(!_stricmp(key,"system.generated.anchor-scene.exe")) {
         wchar_t id[33]{};
-        return GetEnvironmentVariableW(L"VRCOVERLAY_TEST_SESSION",id,33)==32 &&
+        return GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_SESSION",id,33)==32 &&
                wcsspn(id,L"0123456789abcdef")==32;
     }
     vr::EVRApplicationError err{};
@@ -89,11 +89,14 @@ Reading process(Frame in) {
     for(int i=0;i<2;++i) {
         auto& view=in.views[i];
         auto& tags=out.obs[i];
-        if(in.cornersOnly)
-            tags=readCorners(view.pixels.data(),view.w,in.cameras[i],in.head,*in.board,in.lockedUrl);
-        // A moved board can be outside all four predicted regions.
-        if(tags.empty()) {
-            const auto crop=in.board && !in.cornersOnly ?
+        if(view.pixels.empty()) continue;
+        if(in.cornersOnly) {
+            if(in.board)
+                tags=readCorners(view.pixels.data(),view.w,in.cameras[i],in.head,*in.board,in.lockedUrl);
+            // A moved board can be outside all four predicted regions.
+            if(tags.empty()) tags=scanCorners(view.pixels.data(),view.w,view.h,view.w,in.lockedUrl);
+        } else {
+            const auto crop=in.board ?
                 boardRegion(in.cameras[i],in.head,*in.board) : std::nullopt;
             tags=view.read(in.lockedUrl,out.centerOnly[i],crop);
         }
@@ -476,13 +479,11 @@ struct AnchorTracker::Impl {
         lastInvalidPose=0;
         lastRaw=now;
         if(visible) {
-            const auto target=clock.target(now);
-            const bool nearTick=target.motion==Motion::running &&
-                std::abs(target.seconds-std::round(target.seconds))<.12;
-            const bool needClock=nearTick || target.motion==Motion::sample;
             if(!recheck && frame.stable) frame.board=lock;
-            if(frame.board && now<nextClock && !needClock) frame.cornersOnly=true;
-            else nextClock=now+145;
+            // Keep tracking motion at full speed. After acquiring the
+            // clock, a roughly one-second poll still detects a held frame.
+            if(!recheck && now<nextClock) frame.cornersOnly=true;
+            else nextClock=now+900;
             // Reuse only observations of this exact stereo image. A clock
             // scan must still run if the previous pass read only corners.
             frame.identical=frame.board && previousTags && now<=lastGood+100 &&

@@ -25,7 +25,7 @@ bool compositor(HMODULE module) noexcept {
 }
 
 DWORD viewerPid() {
-    auto window=FindWindowW(L"VRCOverlayPreview",nullptr);
+    auto window=FindWindowW(L"OverlaySyncPreview",nullptr);
     DWORD pid{};
     if(!window || !GetWindowThreadProcessId(window,&pid) || !pid) return 0;
     auto process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
@@ -36,7 +36,7 @@ DWORD viewerPid() {
     CloseHandle(process);
     if(!ok || !size || size>=std::size(path)) return 0;
     auto file=wcsrchr(path,L'\\');
-    return file && _wcsicmp(file+1,L"vrcoverlay.exe")==0?pid:0;
+    return file && _wcsicmp(file+1,L"overlaysync.exe")==0?pid:0;
 }
 
 struct Output {

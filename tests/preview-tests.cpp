@@ -7,6 +7,23 @@ void require(bool ok,const char* message) {
     if(!ok) throw std::runtime_error(message);
 }
 
+void playbackNotices() {
+    using enum PlaybackNotice;
+    static_assert(Preview::noticeWidth*9==Preview::noticeHeight*16);
+    require(Preview::noticePixels(none).empty(),"Unexpected overlay before QR lock");
+    std::vector<std::vector<uint32_t>> cards;
+    for(auto value:{loading,signIn,survey,closeLogin}) {
+        auto pixels=Preview::noticePixels(value);
+        require(pixels.size()==Preview::noticeWidth*Preview::noticeHeight,"Missing status card");
+        require(std::all_of(pixels.begin(),pixels.end(),[](uint32_t p){return (p>>24)==255;}),
+                "Transparent status card");
+        require(std::count_if(pixels.begin(),pixels.end(),[](uint32_t p){return (p&255)>160;})>1000,
+                "Missing text on status card");
+        require(std::find(cards.begin(),cards.end(),pixels)==cards.end(),"Indistinguishable status cards");
+        cards.push_back(std::move(pixels));
+    }
+}
+
 void netflixPostplay() {
     const std::wstring title=L"https://www.netflix.com/watch/123";
     PlaybackNavigation route(title);
@@ -103,8 +120,10 @@ void playbackRedirects() {
         require(provider,"Unknown playback provider");
         PlaybackNavigation route(page);
         require(route.starting(route.entry,1) && !route.signingIn(),"Player opened login");
+        require(!route.hasDocument(),"Empty browser ready for capture");
         require(route.starting(login,1) && route.signingIn(),"Redirect did not suspend capture");
         route.completed(1,true,login,100);
+        require(route.hasDocument() && !route.returningToPlayer(),"Missing sign-in notice");
         require(route.poll(1000)==Action::none,"Interrupted sign-in");
         require(route.starting(home,2),"Blocked sign-in landing");
         route.changed(home,1100);
@@ -123,6 +142,7 @@ void playbackRedirects() {
         require(route.poll(6000)==Action::none && route.signingIn(),"Automatic redirect loop");
         const auto natural=std::wstring(page)+L"?from=home";
         require(route.starting(natural,5),"Site return was blocked");
+        require(route.returningToPlayer() && !route.hasDocument(),"Sign-in notice during redirect");
         route.completed(5,true,natural,6100);
         require(!route.atPlayer() && route.poll(6400)==Action::resume && route.atPlayer(),
                 "Natural return reloaded player");
@@ -226,6 +246,7 @@ void playbackRedirects() {
 
 int wmain(int argc,wchar_t** argv) try {
     if(argc!=2) return 2;
+    playbackNotices();
     playbackRedirects();
     netflixPostplay();
     const auto policy=anchor::UrlPolicy::load(argv[1]);

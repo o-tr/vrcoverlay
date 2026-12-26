@@ -17,7 +17,7 @@ function fixture(t) {
     async find(key) { return objects.get(key); },
     async upload({ key, seconds, bytes }) {
       assert.equal(objects.has(key), false);
-      const saved = { seconds, bytes, movieUrl: 'https://media.example.net/movies/v8/' + key + '.webm' };
+      const saved = { seconds, bytes, movieUrl: 'https://media.example.net/movies/v9/' + key + '.webm' };
       objects.set(key, saved);
       return { ...saved, reused: false };
     },
@@ -101,8 +101,8 @@ test('startup removes interrupted current encodes without touching older or unre
   const { settings, store } = fixture(t);
   const key = movieKey(video.url);
   const keep = ['vrc3-' + key + '.part', 'vrc-v4-' + key + '.part', 'vrc-v5-' + key + '.part',
-    'vrc-v6-' + key + '.part', 'vrc-v7-webm-2px-' + key + '.part', 'vrc-v8-other.part', 'unrelated.mp4'];
-  for (const name of [...keep, 'vrc-v8-' + key + '.part']) {
+    'vrc-v6-' + key + '.part', 'vrc-v7-webm-2px-' + key + '.part', 'vrc-v8-' + key + '.part', 'overlaysync-v9-other.part', 'unrelated.mp4'];
+  for (const name of [...keep, 'overlaysync-v9-' + key + '.part']) {
     writeFileSync(join(settings.dataDir, name), 'untouched');
   }
   const jobs = createJobs(settings, store, () => assert.fail('no render'));
@@ -226,7 +226,7 @@ test('a confirmed removal immediately invalidates the cached playback link', asy
   t.after(() => jobs.close());
   const input = { url: video.url };
   const key = movieKey(input.url);
-  objects.set(key, { seconds: 5, bytes: 42, movieUrl: 'https://media.example.org/v8/' + key + '.webm' });
+  objects.set(key, { seconds: 5, bytes: 42, movieUrl: 'https://media.example.org/v9/' + key + '.webm' });
   assert.equal((await jobs.lookup(input)).state, 'ready');
   objects.delete(key);
   await assert.rejects(jobs.submit(input), { status: 400 });

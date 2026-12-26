@@ -17,7 +17,7 @@ const config = {
   S3_NORMAL_PUBLIC_BASE_URL: 'https://media.example.org/movies',
   S3_NORMAL_ACCESS_KEY: 'test', S3_NORMAL_SECRET_KEY: 'test',
 };
-const expected = 'https://media.example.org/movies/v8/' + key + '.webm';
+const expected = 'https://media.example.org/movies/v9/' + key + '.webm';
 
 test('storage requires explicit storage and playback locations', () => {
   for (const name of ['S3_NORMAL_ENDPOINT', 'S3_NORMAL_BUCKET', 'S3_NORMAL_PUBLIC_BASE_URL']) {
@@ -30,7 +30,7 @@ test('storage requires explicit storage and playback locations', () => {
 function fixture(t, bytes, send) {
   t.mock.method(S3Client.prototype, 'send', async command => {
     assert.equal(command.input.Bucket, 'example-movies');
-    assert.equal(command.input.Key, 'v8/' + key + '.webm');
+    assert.equal(command.input.Key, 'v9/' + key + '.webm');
     return send(command);
   });
   const dir = mkdtempSync(join(tmpdir(), 'qr-upload-'));

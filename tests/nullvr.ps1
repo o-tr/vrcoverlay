@@ -30,7 +30,7 @@ $ErrorActionPreference='Stop'
 $base=(Resolve-Path -LiteralPath $Build).Path
 $bin=Join-Path $base Release
 $driver='sweep'
-$env:VRCOVERLAY_TEST_SESSION=$null
+$env:OVERLAYSYNC_TEST_SESSION=$null
 $env:VR_OVERLAY_TEST_ROOT=$null
 # Accept only the prepared local test fixture. No driver or add-on is
 # ever registered or copied into an installed SteamVR installation.
@@ -43,15 +43,15 @@ foreach($p in @((Split-Path $work),$work,$vr,"$vr/bin","$vr/bin/win64","$vr/driv
 if((Get-ChildItem -LiteralPath "$vr/drivers" -Directory).Name | Where-Object {$_ -notin 'null','sweep'}) {
     throw 'Only dummy drivers are allowed in the test runtime'
 }
-$hasAddon=Test-Path -LiteralPath "$vr/bin/win64/VRCOverlay.addon64"
+$hasAddon=Test-Path -LiteralPath "$vr/bin/win64/OverlaySync.addon64"
 if($MissingInput -eq $hasAddon){throw 'Check the add-on presence in the test runtime'}
 $env:VR_RUNTIME_PATH=$vr
 $env:VR_OVERRIDE=$vr
 $env:VR_OVERLAY_TEST_ROOT=$root
-$env:VRCOVERLAY_TEST_SESSION=[guid]::NewGuid().ToString('N')
-$env:VRCOVERLAY_TEST_OFF_AXIS=if($OffAxis){'1'}else{$null}
-$env:VRCOVERLAY_TEST_DYNAMIC=if($DynamicResolution){'1'}else{$null}
-$env:VRCOVERLAY_TEST_RECOMMENDED=if($FullSize){"$([Math]::Max($EyeWidth,$ResizeWidth))x$([Math]::Max($EyeHeight,$ResizeHeight))"}else{$null}
+$env:OVERLAYSYNC_TEST_SESSION=[guid]::NewGuid().ToString('N')
+$env:OVERLAYSYNC_TEST_OFF_AXIS=if($OffAxis){'1'}else{$null}
+$env:OVERLAYSYNC_TEST_DYNAMIC=if($DynamicResolution){'1'}else{$null}
+$env:OVERLAYSYNC_TEST_RECOMMENDED=if($FullSize){"$([Math]::Max($EyeWidth,$ResizeWidth))x$([Math]::Max($EyeHeight,$ResizeHeight))"}else{$null}
 if(!(Test-Path "$vr/drivers/$driver/bin/win64/driver_$driver.dll")){throw "Missing $driver test driver"}
 foreach($p in @(Get-Process vrserver,vrmonitor,vrcompositor,vrstartup,steamvr_room_setup -ErrorAction SilentlyContinue)) {
     if(!$p.HasExited){throw 'Close the running SteamVR session first.'}
@@ -148,7 +148,7 @@ try {
     $scene=Start-Process $sceneExe -ArgumentList $sceneArgs -WindowStyle Hidden -PassThru -RedirectStandardError "$root/scene-error.txt" -RedirectStandardOutput "$root/scene.log"
     $deadline=[datetime]::Now.AddSeconds(40)
 
-    $expectedModel='HMD=VRCOverlay Test HMD'
+    $expectedModel='HMD=OverlaySync Test HMD'
     while(!(Select-String -Path "$root/scene.log" -Pattern $expectedModel -Quiet -ErrorAction SilentlyContinue)) {
         if($scene.HasExited -or [datetime]::Now -gt $deadline) {
             Get-Content "$root/scene-error.txt"
@@ -164,7 +164,7 @@ try {
     }
     $testRules=Join-Path $root 'test-patterns.txt'
     $page=if($Showcase){'showcase.html'}else{'index.html'}
-    "https://qr.vrcoverlay.test/$page" | Set-Content -LiteralPath $testRules -Encoding utf8NoBOM
+    "https://qr.overlaysync.test/$page" | Set-Content -LiteralPath $testRules -Encoding utf8NoBOM
     $playerArgs=@('--qr-patterns',('"{0}"' -f $testRules))
     if($Interactive -or $Occlusion) {
         $playerArgs+=@('--no-preview','--exit-with-scene')
@@ -176,20 +176,20 @@ try {
     if($RestartViewer) {
         # Stop only our disposable test client, before a WebView opens.
         # The producer must recover even though the client cannot detach.
-        $client=Start-Process "$bin/vrcoverlay.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/first.log" -RedirectStandardError "$root/first-err.log"
+        $client=Start-Process "$bin/overlaysync.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/first.log" -RedirectStandardError "$root/first-err.log"
         $deadline=[datetime]::Now.AddSeconds(10)
         while(!(Select-String -LiteralPath "$root/first.log" -Pattern '^Anchor t=[012] QR' -Quiet)) {
             if($client.HasExited -or $scene.HasExited -or [datetime]::Now -gt $deadline){throw 'No active test viewer'}
             Start-Sleep -Milliseconds 25
         }
-        if($client.HasExited -or $client.Path -ne (Join-Path $bin 'vrcoverlay.exe') -or
+        if($client.HasExited -or $client.Path -ne (Join-Path $bin 'overlaysync.exe') -or
            (Select-String -LiteralPath "$root/first.log" -Pattern 'Opening QR player' -Quiet)){throw 'Unexpected first viewer state'}
         Stop-Process -InputObject $client -Force
         if(!$client.WaitForExit(5000)){throw 'Test client did not exit'}
         $startupLog=Get-Content -LiteralPath "$root/first.log" -Raw
         Write-Host 'Stopped the first test viewer during active GPU input.'
     }
-    $player=Start-Process "$bin/vrcoverlay.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/anchor.log" -RedirectStandardError "$root/anchor-err.log"
+    $player=Start-Process "$bin/overlaysync.exe" -ArgumentList $playerArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput "$root/anchor.log" -RedirectStandardError "$root/anchor-err.log"
     if($Interactive) {
         Write-Host 'Arrows: move, Q/E: turn, W/S: depth, H: hide, C: 4/3/1 QR codes, Esc: exit'
         $deadline=[datetime]::Now.AddSeconds($PreviewSeconds+5)

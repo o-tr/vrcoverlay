@@ -14,7 +14,7 @@ $cache=[IO.Path]::GetFullPath($Tools,$PWD.Path)
 
 $dist=Join-Path $root 'dist'
 $version=(Get-Content -LiteralPath "$root/version.txt" -Raw).Trim()
-$installer="VRCOverlay-v$version-windows-x64-setup.exe"
+$installer="OverlaySync-v$version-windows-x64-setup.exe"
 function Confirm-PublicBinary([string]$Path) {
     $file=Get-Item -LiteralPath $Path
     # Inno Setup pads the version string in its loader resource.
@@ -31,10 +31,10 @@ function Confirm-PublicBinary([string]$Path) {
         }
     }
 }
-foreach($binary in 'VRCOverlay.addon64','steamvr-path.exe','vrcoverlay.exe') {
+foreach($binary in 'OverlaySync.addon64','steamvr-path.exe','overlaysync.exe') {
     Confirm-PublicBinary "$root/Release/$binary"
 }
-& "$cache/inno/ISCC.exe" /Q "/DProductVersion=$version" "/DBuild=$root" "/DTools=$cache" "/DDist=$dist" "$PSScriptRoot/VRCOverlay.iss"
+& "$cache/inno/ISCC.exe" /Q "/DProductVersion=$version" "/DBuild=$root" "/DTools=$cache" "/DDist=$dist" "$PSScriptRoot/OverlaySync.iss"
 $path=Join-Path $dist $installer
 Confirm-PublicBinary $path
 $sha=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()

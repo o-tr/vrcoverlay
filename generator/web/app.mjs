@@ -1,4 +1,5 @@
 import { playbackUrl, clock, duration } from '../shared/format.mjs';
+import footer from '../shared/movie-footer.inc?raw';
 
 const byId = id => document.getElementById(id);
 const form = byId('form');
@@ -26,9 +27,9 @@ byId('local').hidden = !local;
 // Static layout illustration. These are not decodable QR symbols.
 function illustrate() {
   const ctx = diagram.getContext('2d');
-  ctx.fillStyle = 'white';
-  ctx.fillRect(0, 0, diagram.width, diagram.height);
   ctx.fillStyle = 'black';
+  ctx.fillRect(0, 0, diagram.width, diagram.height);
+  ctx.fillStyle = 'white';
   let seed = 149;
   function symbol(x, y, modules) {
     ctx.save();
@@ -42,16 +43,31 @@ function illustrate() {
     }
     for (const [dx, dy] of [[0, 0], [end, 0], [0, end]]) {
       ctx.fillRect(dx, dy, 7, 7);
-      ctx.fillStyle = 'white';
-      ctx.fillRect(dx + 1, dy + 1, 5, 5);
       ctx.fillStyle = 'black';
+      ctx.fillRect(dx + 1, dy + 1, 5, 5);
+      ctx.fillStyle = 'white';
       ctx.fillRect(dx + 2, dy + 2, 3, 3);
     }
     ctx.restore();
   }
-  // Match DirectMovie's corner markers. The center size varies by URL.
-  for (const x of [8, 198]) for (const y of [14, 72]) symbol(x, y, 25);
-  symbol(86, 26, 41);
+  // Show the actual frame geometry with dummy, non-decodable payloads.
+  for (const x of [8, 198]) for (const y of [14, 72]) {
+    ctx.fillStyle = 'white';
+    ctx.fillRect(x, y, 50, 50);
+    ctx.fillStyle = 'black';
+    ctx.fillRect(x + 4, y + 4, 42, 42);
+    ctx.fillStyle = 'white';
+    const cell = i => 8 + i * 4 + (i >= 4 ? 2 : 0);
+    for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) {
+      seed = (seed * 16807) % 2147483647;
+      if (seed % 2) ctx.fillRect(x + cell(i), y + cell(j), 4, 4);
+    }
+  }
+  symbol(98, 42, 29);
+  for (const [row, line] of footer.match(/[.#]+/g).entries()) {
+    const left = (diagram.width / 2 - line.length) & ~1;
+    for (let x = 0; x < line.length; x++) if (line[x] === '#') ctx.fillRect(left + 2 * x, 114 + row * 2, 2, 2);
+  }
 }
 
 async function request(path, data, signal) {

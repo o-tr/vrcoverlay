@@ -14,7 +14,7 @@ $video=$media.streams[0]
 if($LASTEXITCODE -or $media.streams.Count -ne 1 -or $video.codec_name -ne 'vp8' -or
    $video.width -ne 256 -or $video.height -ne 144 -or $video.avg_frame_rate -ne '1/1' -or
    [long]$video.nb_read_packets -ne $Seconds -or [double]$media.format.duration -ne $Seconds){
-    throw 'Unexpected v8 WebM format or timing'
+    throw 'Unexpected v9 WebM format or timing'
 }
 "QR movie bytes=$($file.Length) frames=$($video.nb_read_packets) fps=1 seconds=$Seconds SHA256=$((Get-FileHash -LiteralPath $file.FullName).Hash)"
 if($Endpoint){
@@ -23,7 +23,7 @@ if($Endpoint){
        ($base.Scheme -ne 'https' -and !($base.Scheme -eq 'http' -and $base.IsLoopback))){
         throw 'Set -PublicBaseUrl or S3_NORMAL_PUBLIC_BASE_URL to an HTTPS base URL or local test origin'
     }
-    $prefix=[regex]::Escape($PublicBaseUrl.TrimEnd('/') + '/v8/')
+    $prefix=[regex]::Escape($PublicBaseUrl.TrimEnd('/') + '/v9/')
     if($Endpoint -cnotmatch ('\A' + $prefix + '[a-f0-9]{64}\.webm\z')){
         throw 'Expected the public URL of a QR object'
     }

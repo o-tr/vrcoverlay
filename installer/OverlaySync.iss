@@ -2,19 +2,20 @@
   #error Run installer/build.ps1
 #endif
 #define Bin Build + "\Release"
-#define App Build + "\VRCOverlay"
+#define App Build + "\OverlaySync"
 #define Runtime Tools + "\ReShade64.dll"
-#define Addon Bin + "\VRCOverlay.addon64"
+#define Addon Bin + "\OverlaySync.addon64"
 #define Settings SourcePath + "\ReShade.ini"
 
 [Setup]
-AppName=VRCOverlay
+AppName=OverlaySync
 AppVersion={#ProductVersion}
 AppPublisher=ootr
 VersionInfoVersion={#ProductVersion}.0
 VersionInfoProductVersion={#ProductVersion}.0
 VersionInfoProductTextVersion={#ProductVersion}
-VersionInfoDescription=VRCOverlay Setup
+VersionInfoDescription=OverlaySync Setup
+SetupIconFile=..\cmake\OverlaySync.ico
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 MinVersion=10.0.22000
@@ -25,12 +26,12 @@ DisableDirPage=no
 DisableWelcomePage=no
 CloseApplications=no
 RestartApplications=no
-UninstallDisplayIcon={app}\vrcoverlay.exe
+UninstallDisplayIcon={app}\overlaysync.exe
 Compression=lzma2
 SolidCompression=yes
 OutputDir={#Dist}
 #ifdef Fixture
-AppId=VRCOverlay.Test
+AppId=OverlaySync.Test
 DefaultDirName={src}\viewer
 UninstallFilesDir={app}
 CreateUninstallRegKey=no
@@ -38,18 +39,19 @@ UsePreviousAppDir=no
 UsePreviousLanguage=no
 OutputBaseFilename=Fixture
 #else
+; Retain the installed product identity for upgrades.
 AppId=ootr.VRCOverlay
-DefaultDirName={autopf}\VRCOverlay
-OutputBaseFilename=VRCOverlay-v{#ProductVersion}-windows-x64-setup
+DefaultDirName={autopf}\OverlaySync
+OutputBaseFilename=OverlaySync-v{#ProductVersion}-windows-x64-setup
 #endif
 
 [Languages]
 Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Messages]
-WelcomeLabel1=VRCOverlay のセットアップ
-WelcomeLabel2=VRCOverlay をインストールします。合成前の映像から QR を読み取るため、SteamVR に ReShade と専用アドオンも追加します。%n%nSteamVR と VRCOverlay を終了してください。VRChat のファイルや HMD ドライバーは変更しません。%n%nWebView2 Runtime がない場合は、同梱の Microsoft 公式セットアップがインターネット経由でインストールします。
-FinishedLabel=VRCOverlay のインストールが完了しました。%n%nSteamVR と VRChat を起動し、スタートメニューから VRCOverlay を開いてください。
+WelcomeLabel1=OverlaySync のセットアップ
+WelcomeLabel2=OverlaySync をインストールします。合成前の映像から QR を読み取るため、SteamVR に ReShade と専用アドオンも追加します。%n%nSteamVR と OverlaySync を終了してください。VRChat のファイルや HMD ドライバーは変更しません。%n%nWebView2 Runtime がない場合は、同梱の Microsoft 公式セットアップがインターネット経由でインストールします。
+FinishedLabel=OverlaySync のインストールが完了しました。%n%nSteamVR と VRChat を起動し、スタートメニューから OverlaySync を開いてください。
 
 [Files]
 Source: "{#App}\MPL-2.0.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -57,7 +59,7 @@ Source: "{#Tools}\ReShade-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\steamvr-path.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\openvr_api.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Tools}\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy
-Source: "{#App}\vrcoverlay.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#App}\overlaysync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\url-patterns.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "{#App}\OpenVR-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\WebView2-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -65,7 +67,7 @@ Source: "{#App}\ZXing-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\ZXing-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#App}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 ; The uninstaller checks ownership and content before removing shared files.
-Source: "{#Addon}"; DestDir: "{code:SteamBin}"; Flags: ignoreversion uninsneveruninstall
+Source: "{#Addon}"; DestDir: "{code:SteamBin}"; Flags: ignoreversion uninsneveruninstall; AfterInstall: RetirePreviousAddon
 Source: "{#Settings}"; DestDir: "{code:SteamBin}"; Attribs: readonly; Flags: ignoreversion overwritereadonly uninsneveruninstall
 Source: "{#Runtime}"; DestDir: "{code:SteamBin}"; DestName: "dxgi.dll"; Flags: ignoreversion uninsneveruninstall
 
@@ -74,22 +76,27 @@ Type: files; Name: "{app}\steamvr.ini"
 
 [INI]
 Filename: "{app}\steamvr.ini"; Section: "Installed"; Key: "Bin"; String: "{code:SteamBin}"; Flags: uninsdeleteentry uninsdeletesectionifempty
-Filename: "{app}\steamvr.ini"; Section: "Installed"; Key: "VRCOverlay.addon64"; String: "{#GetSHA256OfFile(Addon)}"; Flags: uninsdeleteentry uninsdeletesectionifempty
+Filename: "{app}\steamvr.ini"; Section: "Installed"; Key: "OverlaySync.addon64"; String: "{#GetSHA256OfFile(Addon)}"; Flags: uninsdeleteentry uninsdeletesectionifempty
 Filename: "{app}\steamvr.ini"; Section: "Installed"; Key: "dxgi.dll"; String: "{#GetSHA256OfFile(Runtime)}"; Flags: uninsdeleteentry uninsdeletesectionifempty
 Filename: "{app}\steamvr.ini"; Section: "Installed"; Key: "ReShade.ini"; String: "{#GetSHA256OfFile(Settings)}"; Flags: uninsdeleteentry uninsdeletesectionifempty
 
 #ifndef Fixture
+[InstallDelete]
+Type: files; Name: "{autoprograms}\VRCOverlay.lnk"; Check: PreviousViewer
+Type: files; Name: "{app}\vrcoverlay.exe"; Check: PreviousViewer
+
 [Icons]
-Name: "{autoprograms}\VRCOverlay"; Filename: "{app}\vrcoverlay.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\OverlaySync"; Filename: "{app}\overlaysync.exe"; WorkingDir: "{app}"
 #endif
 
 [Code]
 const
+  PreviousAddon = 'VRCOverlay.addon64';
   RuntimeKey = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
-  CloseApps = 'SteamVR と VRCOverlay を終了してから、もう一度お試しください。';
+  CloseApps = 'SteamVR と OverlaySync を終了してから、もう一度お試しください。';
   MissingSteam = 'SteamVR のインストール先を確認できません。SteamVR を一度起動して終了し、セットアップをやり直してください。';
   ForeignFile = '既存のファイルと競合するため、インストールを中止しました。上書きはしていません。';
-  MissingAgreement = 'インストールには VRCOverlay と ReShade の両方の利用規約への同意が必要です。';
+  MissingAgreement = 'インストールには OverlaySync と ReShade の両方の利用規約への同意が必要です。';
 var
   BinDir: String;
   AppTerms, ReShadeTerms: TOutputMsgMemoWizardPage;
@@ -181,6 +188,31 @@ begin
             ((CompareText(BinDir, Installed('Bin')) = 0) and HasHash(Path, Installed(Name)));
 end;
 
+#ifndef Fixture
+function PreviousViewer: Boolean;
+var
+  Code: Integer;
+begin
+  Result := (CompareText(BinDir, Installed('Bin')) = 0) and
+            HasHash(AddBackslash(BinDir) + PreviousAddon, Installed(PreviousAddon)) and
+            Exec(ExpandConstant('{tmp}\steamvr-path.exe'), ExpandConstant('--previous "{app}"'),
+                 ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+#endif
+
+procedure RetirePreviousAddon;
+var
+  Path: String;
+begin
+  { ReShade loads every addon64. Only replace a copy owned by this setup. }
+  Path := AddBackslash(BinDir) + PreviousAddon;
+  if not FileExists(Path) then exit;
+  if not KnownFile(PreviousAddon) then RaiseException(ForeignFile);
+  if not DeleteFile(Path) then
+    RaiseException('旧アドオンを削除できませんでした。' + #13#10 + Path);
+  DeleteIniEntry('Installed', PreviousAddon, ExpandConstant('{app}\steamvr.ini'));
+end;
+
 function OtherAddons(const Pattern: String): Boolean;
 var
   F: TFindRec;
@@ -189,7 +221,8 @@ begin
   if FindFirst(AddBackslash(BinDir) + Pattern, F) then begin
     try
       repeat
-        if CompareText(F.Name, 'VRCOverlay.addon64') <> 0 then begin
+        if (CompareText(F.Name, 'OverlaySync.addon64') <> 0) and
+           (CompareText(F.Name, PreviousAddon) <> 0) then begin
           Result := True;
           exit;
         end;
@@ -208,7 +241,7 @@ begin
   if BinDir = '' then exit;
   Previous := Installed('Bin');
   if (Previous <> '') and (CompareText(Previous, BinDir) <> 0) then begin
-    Result := 'SteamVR の場所が変わっています。前の VRCOverlay をアンインストールしてから再実行してください。';
+    Result := 'SteamVR の場所が変わっています。前の OverlaySync をアンインストールしてから再実行してください。';
     exit;
   end;
   if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), BinDir) = 0 then begin
@@ -216,7 +249,7 @@ begin
     exit;
   end;
   Result := ForeignFile + #13#10 + BinDir;
-  if not KnownFile('VRCOverlay.addon64') or not KnownFile('dxgi.dll') or
+  if not KnownFile('OverlaySync.addon64') or not KnownFile(PreviousAddon) or not KnownFile('dxgi.dll') or
      not KnownFile('ReShade.ini') or FileExists(BinDir + '\d3d11.dll') or
      FileExists(BinDir + '\ReShade64.dll') or OtherAddons('*.addon64') or
      OtherAddons('*.addon') then exit;
@@ -237,8 +270,8 @@ end;
 
 procedure InitializeWizard;
 begin
-  AppTerms := AddTerms(wpWelcome, 'VRCOverlay の利用規約（1/2）',
-    'Mozilla Public License 2.0' + #13#10 + 'ソースコード   https://github.com/o-tr/vrcoverlay/tree/v{#ProductVersion}',
+  AppTerms := AddTerms(wpWelcome, 'OverlaySync の利用規約（1/2）',
+    'Mozilla Public License 2.0' + #13#10 + 'ソースコード   https://github.com/o-tr/overlaysync/tree/v{#ProductVersion}',
     'MPL-2.0.txt');
   ReShadeTerms := AddTerms(AppTerms.ID, 'ReShade の利用規約（2/2）',
     'SteamVR に追加する ReShade 6.9.1 には BSD 3-Clause ライセンスが適用されます。',
@@ -289,9 +322,9 @@ function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoType
 begin
   Result := MemoDirInfo + NewLine + NewLine +
     'SteamVR に追加するファイル' + NewLine + Space + BinDir + NewLine +
-    Space + 'dxgi.dll    ReShade.ini    VRCOverlay.addon64' + NewLine + NewLine +
+    Space + 'dxgi.dll    ReShade.ini    OverlaySync.addon64' + NewLine + NewLine +
     'ReShade は同じフォルダーのほかの SteamVR プロセスでも読み込まれます。' +
-    'VRCOverlay アドオンは vrcompositor.exe だけで動作します。';
+    'OverlaySync アドオンは vrcompositor.exe だけで動作します。';
 end;
 
 function OpenDirectory(Name: String; Access, Share: Cardinal; Security: Integer;
@@ -360,7 +393,7 @@ begin
   BinDir := Installed('Bin');
   if (BinDir <> '') and (CompareText(BinDir, LocateRuntime(ExpandConstant('{app}'))) = 0) then begin
     RemoveOwned('dxgi.dll', '{#GetSHA256OfFile(Runtime)}');
-    RemoveOwned('VRCOverlay.addon64', '{#GetSHA256OfFile(Addon)}');
+    RemoveOwned('OverlaySync.addon64', '{#GetSHA256OfFile(Addon)}');
     RemoveOwned('ReShade.ini', '{#GetSHA256OfFile(Settings)}');
   end else if BinDir <> '' then
     SuppressibleMsgBox('SteamVR の場所が変わったため、次のフォルダーのファイルを残しました。' + #13#10 + BinDir, mbInformation, MB_OK, IDOK);

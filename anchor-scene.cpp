@@ -28,7 +28,7 @@ constexpr int tile=1024;
 constexpr int panel=512;
 void triggerTest(const wchar_t* prefix) {
     wchar_t session[33]{};
-    if(GetEnvironmentVariableW(L"VRCOVERLAY_TEST_SESSION",session,33)!=32)
+    if(GetEnvironmentVariableW(L"OVERLAYSYNC_TEST_SESSION",session,33)!=32)
         throw std::runtime_error("Missing isolated test session");
     auto trigger=OpenEventW(EVENT_MODIFY_STATE,FALSE,(std::wstring(prefix)+session).c_str());
     if(!trigger) throw std::runtime_error("Missing test HMD");
@@ -98,7 +98,7 @@ struct Experiment {
     Quad plane,blit,eyeBlit[2];
     HWND window{};
     bool silent{},hidden{},showcase{},holdTest{},sweep{},walk{},occlusion{};
-    std::string url="https://qr.vrcoverlay.test/index.html";
+    std::string url="https://qr.overlaysync.test/index.html";
     int second=-1,occluded=0;
     double x=0.22,y=0.10,z=-2.0,yaw=0.16,pitch=-0.05,boardWidth=2.60;
     Transform home{},viewPose{};
@@ -121,7 +121,7 @@ struct Experiment {
     void updateResolution(bool playing) {
         if(!dynamicResolution) return;
         if(playing && !scaling) {
-            triggerTest(L"Local\\VRCOverlay-Resolution-");
+            triggerTest(L"Local\\OverlaySync-Resolution-");
             scaling=true;
         }
         uint32_t w{},h{};
@@ -139,7 +139,7 @@ struct Experiment {
         char model[256]{};
         sys->GetStringTrackedDeviceProperty(0,vr::Prop_ModelNumber_String,model,sizeof model);
 
-        if(std::string(model)!="VRCOverlay Test HMD")
+        if(std::string(model)!="OverlaySync Test HMD")
             throw std::runtime_error("Automatic test requires the selected dummy HMD");
         int32_t index=-1;
         sys->GetDXGIOutputInfo(&index);
@@ -156,7 +156,7 @@ struct Experiment {
             DWORD style=WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
             AdjustWindowRect(&r,style,FALSE);
             window=CreateWindowExW(0,L"STATIC",
-                L"VRCOverlay    |    1   Scene (left)      2   SteamVR (left)      3   SteamVR (right)    |    Arrows: move    Q/E: tilt    W/S: depth    H: hide    C: 4/3/1 QR    Esc: close",
+                L"OverlaySync    |    1   Scene (left)      2   SteamVR (left)      3   SteamVR (right)    |    Arrows: move    Q/E: tilt    W/S: depth    H: hide    C: 4/3/1 QR    Esc: close",
                 style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
             if(!window) throw std::runtime_error("Preview window failed");
             DXGI_SWAP_CHAIN_DESC d{};
@@ -490,9 +490,9 @@ struct Sweep {
     V3 travel{};
     int missing{};
     void start(bool turnHead) {
-        if(vr::VROverlay()->FindOverlay("vrcoverlay.phase0",&handle))
+        if(vr::VROverlay()->FindOverlay("overlaysync.phase0",&handle))
             throw std::runtime_error("Missing isolated sweep test overlay");
-        if(turnHead) triggerTest(L"Local\\VRCOverlay-Sweep-");
+        if(turnHead) triggerTest(L"Local\\OverlaySync-Sweep-");
     }
     void sample(const Experiment& app,ULONGLONG elapsed) {
         if(!handle) start(app.sweep);
@@ -782,7 +782,7 @@ int wmain(int argc,wchar_t** argv) try {
        (dynamicResolution && (!direct || changeWidth))) return 2;
     Experiment app;
     app.silent=test; app.showcase=showcase;
-    if(showcase) app.url="https://qr.vrcoverlay.test/showcase.html";
+    if(showcase) app.url="https://qr.overlaysync.test/showcase.html";
     app.holdTest=holdTest; app.sweep=sweep; app.walk=walk; app.occlusion=occlusion;
     app.eyeWidth=eyeWidth;app.eyeHeight=eyeHeight;app.bgra=bgra;
     app.changeWidth=changeWidth;app.changeHeight=changeHeight;
@@ -805,9 +805,9 @@ int wmain(int argc,wchar_t** argv) try {
             // Give the viewer all three seconds of the blocked path even
             // on a cold start. No scene pose or clock is shared with it.
             vr::VROverlayHandle_t overlay{};
-            if(vr::VROverlay()->FindOverlay("vrcoverlay.phase0",&overlay)) {
+            if(vr::VROverlay()->FindOverlay("overlaysync.phase0",&overlay)) {
                 if(now-start>14000) throw std::runtime_error("No test overlay");
-                app.url="https://qr.vrcoverlay.test/blocked.html";
+                app.url="https://qr.overlaysync.test/blocked.html";
                 app.render(0);
                 continue;
             }
@@ -827,8 +827,8 @@ int wmain(int argc,wchar_t** argv) try {
         if(direct) {
             // Exercise a disallowed URL before the local test page. Seek with
             // the center visible, then coast while only static corners remain.
-            app.url=second<3 ? "https://qr.vrcoverlay.test/blocked.html" :
-                               "https://qr.vrcoverlay.test/index.html";
+            app.url=second<3 ? "https://qr.overlaysync.test/blocked.html" :
+                               "https://qr.overlaysync.test/index.html";
             if(second>=3) {
                 if(occlusion) second=(second+20)%60;
                 else if(holdTest) second=validation.phase<2?second+20:std::max(0,second-7);

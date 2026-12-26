@@ -1,4 +1,5 @@
 #include "anchor.h"
+#include "fiducial.h"
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -27,18 +28,88 @@ V2 Camera::project(V3 p) const {
 }
 
 namespace {
-void refineGrid(Tag& tag,const uint8_t* lum,int w,int h,int stride);
-// Static markers identify a corner and the page, never a time.
-std::optional<Tag> parseMarker(const std::string& s) {
-    if(s.size()!=13 || !s.starts_with(qrPrefix) || s[3]<'A' || s[3]>'D' || s[4]!=':' ||
-       s.find_first_not_of("0123456789ABCDEF",5)!=s.npos) return {};
-    return Tag{s[3]-'A',-1,{},{},s.substr(5)};
-}
-} // namespace
+// Normal equations for small dense least-squares problems.
+template<int N> struct Fit {
+    using Row=std::array<double,N>;
+    double a[N][N+1]{};
+    void add(const Row& r,double b,double weight=1) {
+        for(int i=0;i<N;++i) {
+            for(int j=0;j<N;++j) a[i][j]+=weight*r[i]*r[j];
+            a[i][N]+=weight*b*r[i];
+        }
+    }
+    bool solve(Row& result) {
+        for(int j=0;j<N;++j) {
+            int pivot=j;
+            for(int i=j+1;i<N;++i)
+                if(std::abs(a[i][j])>std::abs(a[pivot][j])) pivot=i;
+            if(std::abs(a[pivot][j])<1e-12) return false;
+            if(pivot!=j) std::swap(a[j],a[pivot]);
+            const double scale=1/a[j][j];
+            for(int k=j;k<=N;++k) a[j][k]*=scale;
+            for(int i=0;i<N;++i) if(i!=j) {
+                const double f=a[i][j];
+                for(int k=j;k<=N;++k) a[i][k]-=f*a[j][k];
+            }
+        }
+        for(int j=0;j<N;++j) result[j]=a[j][N];
+        return true;
+    }
+};
 
-Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl,int* centerOnly) {
+// Measure the QR in board space. The corner frames give a homography even
+// when the center is too oblique for the QR finder patterns. Sample one
+// luminance at the middle of each 2x2 module and keep a clean quiet zone.
+std::optional<std::string> readCenter(const uint8_t* lum,int width,int height,int stride,const Tags& tags) {
+    if(tags.size()<2) return {};
+    Fit<8> fit;
+    for(const auto& tag:tags) for(int k=0;k<4;++k) {
+        auto [u,v]=feature(tag.corner,k);
+        auto [x,y]=tag.pixels[k];
+        fit.add({1,u,v,0,0,0,u*x,v*x},x);
+        fit.add({0,0,0,1,u,v,u*y,v*y},y);
+    }
+    Fit<8>::Row a;
+    if(!fit.solve(a)) return {};
+    constexpr int maxSide=maxClockModules,margin=5,side=maxSide+2*margin;
+    std::array<uint8_t,side*side> image{};
+    int lo=255,hi=0;
+    for(int y=0;y<maxSide;++y) for(int x=0;x<maxSide;++x) {
+        const double u=(x-maxSide/2)*2.-1,v=frameH/2-clockCenter+1-(y-maxSide/2)*2.;
+        double d=frameW-a[6]*u-a[7]*v;
+        double px=(frameW*a[0]+u*a[1]+v*a[2])/d-.5,py=(frameW*a[3]+u*a[4]+v*a[5])/d-.5;
+        if(!(px>=0 && py>=0 && px<width-1 && py<height-1)) continue;
+        const auto* p=lum+size_t(py)*stride+int(px);
+        double dx=px-int(px),dy=py-int(py);
+        int c=int((1-dy)*(p[0]*(1-dx)+p[1]*dx)+dy*(p[stride]*(1-dx)+p[stride+1]*dx)+.5);
+        lo=std::min(lo,c);
+        hi=std::max(hi,c);
+        image[(margin+y)*side+margin+x]=uint8_t(c);
+    }
+    if(hi-lo<20) return {};
+    for(auto& value:image) value=value>(hi+lo)/2 ? 0 : 255;
     using namespace ZXing;
-    if(centerOnly) *centerOnly=-1;
+    const auto options=ReaderOptions().setFormats(BarcodeFormat::QRCode)
+        .setIsPure(true).setTryInvert(false).setBinarizer(Binarizer::FixedThreshold);
+    auto code=ReadBarcode({image.data(),side,side,ImageFormat::Lum},options);
+    if(code.isValid()) return code.text();
+    return {};
+}
+
+std::vector<std::string> scanCenters(const uint8_t* lum,int width,int height,int stride,const Tags& tags) {
+    if(auto center=readCenter(lum,width,height,stride,tags)) return {*center};
+    // With fewer anchors, a visible center can still supply the clock.
+    using namespace ZXing;
+    // Only the center is a QR. Normalize its polarity once, rather than
+    // asking the QR detector to search the entire image twice.
+    std::vector<uint8_t> inverted(size_t(width)*height);
+    for(int y=0;y<height;++y) {
+        const auto* src=lum+size_t(y)*stride;
+        auto* row=inverted.data()+size_t(y)*width;
+        for(int x=0;x<width;++x) row[x]=255-src[x];
+    }
+    lum=inverted.data();
+    stride=width;
     auto options=ReaderOptions().setFormats(BarcodeFormat::QRCode)
         .setTryHarder(true).setTryInvert(false).setTryDownscale(false).setMaxNumberOfSymbols(12);
     // A native binary frame can align every module with ZXing's 8x8
@@ -58,29 +129,26 @@ Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string
         if(binary && seen[0] && seen[1] && levels[1]-levels[0]>32)
             options.setBinarizer(Binarizer::FixedThreshold);
     }
-    Tags tags;
+    std::vector<std::string> out;
+    for(const auto& item:ReadBarcodes({lum,width,height,ImageFormat::Lum,stride},options))
+        if(item.isValid()) out.push_back(item.text());
+    return out;
+}
+} // namespace
+
+Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl,int* centerOnly) {
+
+    if(centerOnly) *centerOnly=-1;
+    auto tags=fiducial::find(lum,width,height,stride);
+    if(tags.empty() && (!centerOnly || lockedUrl.empty())) return {};
     std::vector<std::pair<std::string,int>> centers;
-    unsigned seen=0;
-    for(const auto& item:ReadBarcodes({lum,width,height,ImageFormat::Lum,stride},options)) {
-        if(!item.isValid()) continue;
-        auto s=item.text();
+    for(const auto& s:scanCenters(lum,width,height,stride,tags)) {
         if(s.starts_with(qrPrefix) && s.size()>9 && s[8]==':' &&
            s.find_first_not_of("0123456789",3)==8 && validDirect(s.substr(9))) {
             const int second=std::stoi(s.substr(3,5));
             if(second>=86400) return {};
             centers.emplace_back(s.substr(9),second);
-            continue;
         }
-        auto tag=parseMarker(s);
-        if(!tag) continue;
-        if(seen&(1u<<tag->corner)) return {};
-        if(!tags.empty() && tags.front().checksum!=tag->checksum) return {};
-        seen|=1u<<tag->corner;
-        for(int k=0;k<4;++k) {
-            auto p=item.position()[k];
-            tag->pixels[k]={double(p.x),double(p.y)};
-        }
-        tags.push_back(*tag);
     }
     if(tags.empty()) {
         if(centerOnly && !lockedUrl.empty() && centers.size()==1 && centers.front().first==lockedUrl)
@@ -101,7 +169,6 @@ Tags decode(const uint8_t* lum,int width,int height,int stride,const std::string
         page=lockedUrl;
     for(auto& tag:tags) {
         tag.url=page;tag.second=second;
-        if(!binary) refineGrid(tag,lum,width,height,stride);
     }
     return tags;
 }
@@ -187,115 +254,6 @@ Tags decodeDimmed(const uint8_t* lum,int width,int height,int stride,const std::
 }
 
 namespace {
-// Normal equations for small dense least-squares problems.
-template<int N> struct Fit {
-    using Row=std::array<double,N>;
-    double a[N][N+1]{};
-    void add(const Row& r,double b,double weight=1) {
-        for(int i=0;i<N;++i) {
-            for(int j=0;j<N;++j) a[i][j]+=weight*r[i]*r[j];
-            a[i][N]+=weight*b*r[i];
-        }
-    }
-    bool solve(Row& result) {
-        for(int j=0;j<N;++j) {
-            int pivot=j;
-            for(int i=j+1;i<N;++i)
-                if(std::abs(a[i][j])>std::abs(a[pivot][j])) pivot=i;
-            if(std::abs(a[pivot][j])<1e-12) return false;
-            if(pivot!=j) std::swap(a[j],a[pivot]);
-            const double scale=1/a[j][j];
-            for(int k=j;k<=N;++k) a[j][k]*=scale;
-            for(int i=0;i<N;++i) if(i!=j) {
-                const double f=a[i][j];
-                for(int k=j;k<=N;++k) a[i][k]-=f*a[j][k];
-            }
-        }
-        for(int j=0;j<N;++j) result[j]=a[j][N];
-        return true;
-    }
-};
-
-// A one-pixel disparity error can mean metres of depth on a distant
-// screen. Refine the integer QR corners using the black-white transitions
-// across the entire 25x25 symbol. Only decoded corner tags qualify.
-void refineGrid(Tag& tag,const uint8_t* lum,int w,int h,int stride) {
-    constexpr int size=25;
-    constexpr double pitch=2./size;
-    constexpr V2 corners[]={{-1,-1},{1,-1},{1,1},{-1,1}};
-    // Map normalized module coordinates [-1,1] to the original image.
-    Fit<8> mapping;
-    for(int k=0;k<4;++k) {
-        auto [u,v]=corners[k];
-        auto [x,y]=tag.pixels[k];
-        auto b=tag.pixels[(k+1)%4];
-        if(std::hypot(x-b.x,y-b.y)<34) return;
-        mapping.add({1,u,v,0,0,0,u*x,v*x},x);
-        mapping.add({0,0,0,1,u,v,u*y,v*y},y);
-    }
-    Fit<8>::Row p;
-    if(!mapping.solve(p) || std::abs(p[6])+std::abs(p[7])>.5) return;
-    auto project=[&](double u,double v) {
-        double q=1-p[6]*u-p[7]*v;
-        return V2{(p[0]+u*p[1]+v*p[2])/q,(p[3]+u*p[4]+v*p[5])/q};
-    };
-    auto sample=[&](double u,double v) {
-        auto pt=project(u,v);
-        double x=pt.x-.5,y=pt.y-.5;
-        if(!(x>=0 && y>=0 && x<w-1 && y<h-1)) return -1.;
-        const auto* a=lum+size_t(y)*stride+int(x);
-        double dx=x-int(x),dy=y-int(y);
-        return (1-dy)*(a[0]*(1-dx)+a[1]*dx)+dy*(a[stride]*(1-dx)+a[stride+1]*dx);
-    };
-    double levels[size][size],lo=255,hi=0;
-    for(int y=0;y<size;++y) for(int x=0;x<size;++x) {
-        double c=sample((x+.5)*pitch-1,(y+.5)*pitch-1);
-        if(c<0) return;
-        levels[y][x]=c;
-        lo=std::min(lo,c);
-        hi=std::max(hi,c);
-    }
-    if(hi-lo<32) return;
-    const double mid=(lo+hi)/2,margin=(hi-lo)*.22;
-    // In module units the linearized homography has two affine rows
-    // plus two shared perspective coefficients. Each contrast edge
-    // constrains only the coordinate perpendicular to that edge.
-    Fit<8> adjust;
-    int counts[2]{};
-    for(int y=0;y<size;++y) for(int x=0;x<size;++x) for(int axis:{0,1}) {
-        if((axis?y:x)==0) continue;
-        double a=levels[y-axis][x-1+axis],b=levels[y][x];
-        if(std::min(a,b)>mid-margin || std::max(a,b)<mid+margin) continue;
-        double u=(x+axis*.5)*pitch-1,v=(y+(1-axis)*.5)*pitch-1;
-        // Locate the transition inside this pair of adjacent modules.
-        double l=-.5,r=.5;
-        for(int j=0;j<3;++j) {
-            double t=.5*(l+r);
-            auto c=sample(u+(1-axis)*pitch*t,v+axis*pitch*t);
-            if((c<mid)==(a<mid)) {l=t;a=c;}
-            else {r=t;b=c;}
-        }
-        if(std::abs(a-b)<1.) continue;
-        const auto delta=l+(mid-a)*(r-l)/(b-a);
-        if(axis) adjust.add({0,0,0,1,u,v,u*v,v*v},delta);
-        else adjust.add({1,u,v,0,0,0,u*u,u*v},delta);
-        ++counts[axis];
-    }
-    Fit<8>::Row d;
-    if(counts[0]<60 || counts[1]<60 || !adjust.solve(d)) return;
-    auto better=tag.pixels;
-    for(int k=0;k<4;++k) {
-        auto [u,v]=corners[k];
-        const auto warp=u*d[6]+v*d[7];
-        const auto du=d[0]+u*d[1]+v*d[2]+u*warp;
-        const auto dv=d[3]+u*d[4]+v*d[5]+v*warp;
-        auto q=project(u+du*pitch,v+dv*pitch);
-        if(!(std::hypot(q.x-better[k].x,q.y-better[k].y)<=2.)) return;
-        better[k]=q;
-    }
-    tag.pixels=better;
-}
-
 // Recover a bearing and orientation from one calibrated eye. Depth is
 // arbitrary until observations from the second eye set the metric scale.
 std::optional<Pose> initialize(const Camera& cam,const Tags& tags) {
@@ -615,10 +573,23 @@ std::optional<BoardStability::Placement> BoardStability::select(const Pose& lock
     return Placement{average,{}};
 }
 
+Tags scanCorners(const uint8_t* lum,int width,int height,int stride,const std::string& lockedUrl) {
+    if(lockedUrl.empty()) return {};
+    auto tags=fiducial::find(lum,width,height,stride);
+    if(tags.empty()) {
+        const auto boosted=boostContrast(lum,width,height,stride);
+        tags=fiducial::find(boosted.data(),width,height,width);
+    }
+    if(tags.empty() || tags.front().checksum!=boardChecksum(lockedUrl)) return {};
+    for(auto& tag:tags) tag.url=lockedUrl;
+    return tags;
+}
+
 Tags readCorners(const uint8_t* lum,int stride,const Camera& view,const Transform& head,
                  const Pose& world,const std::string& lockedUrl) {
     Tags result;
     if(lockedUrl.empty()) return result;
+    const auto checksum=boardChecksum(lockedUrl);
     auto cam=view;
     cam.eye=head*view.eye;
     for(int id=0;id<4;++id) {
@@ -637,8 +608,9 @@ Tags readCorners(const uint8_t* lum,int stride,const Camera& view,const Transfor
         const int w=int(std::min(double(cam.width),x1+extra))-left;
         const int h=int(std::min(double(cam.height),y1+extra))-top;
         if(w<40 || h<40) continue;
-        auto codes=decode(lum+size_t(top)*stride+left,w,h,stride,lockedUrl);
-        for(auto& tag:codes) if(tag.corner==id && tag.url==lockedUrl) {
+        auto codes=fiducial::find(lum+size_t(top)*stride+left,w,h,stride);
+        for(auto& tag:codes) if(tag.corner==id && tag.checksum==checksum) {
+            tag.url=lockedUrl;
             for(auto& point:tag.pixels) {point.x+=left;point.y+=top;}
             tag.second=-1;
             result.push_back(std::move(tag));

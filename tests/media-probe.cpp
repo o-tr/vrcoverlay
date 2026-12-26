@@ -341,7 +341,7 @@ int driftTrial(WebPlayer& web) {
 // values until the page registers its action handler to emulate pose HOLD.
 int syncTrial(WebPlayer& web,const fs::path& base) {
     localTest::prepare(web,base);
-    expected=L"location.origin==='https://qr.vrcoverlay.test' && location.pathname==='/index.html'";
+    expected=L"location.origin==='https://qr.overlaysync.test' && location.pathname==='/index.html'";
     web.start(localTest::page);
     if(!web.direct) return 3;
     auto poll=[&](int qr,int timeout,double goal) {
@@ -395,10 +395,11 @@ int loginTrial(const fs::path& base,bool separateDocument) {
     WebPlayer web;
     localTest::prepare(web,base);
     ShowWindow(web.window,SW_HIDE);
-    static constexpr LoginService service{L"Test","https://qr.vrcoverlay.test/",
-                                           L"https://qr.vrcoverlay.test/login"};
+    static constexpr LoginService service{L"Test","https://qr.overlaysync.test/",
+                                           L"https://qr.overlaysync.test/login"};
     web.watchNavigation(std::make_shared<PlaybackNavigation>(localTest::page,&service));
     web.installPlayback(WebPlayer::pageCondition(localTest::page),web.navigation->site);
+    if(web.beforeCapture(0)!=PlaybackNotice::loading || web.beforeCapture(10000)!=PlaybackNotice::none) return 30;
     check_hresult(web.view->Navigate(localTest::page));
     auto until=[&](auto ready) {
         const auto deadline=GetTickCount64()+6000;
@@ -412,7 +413,8 @@ int loginTrial(const fs::path& base,bool separateDocument) {
     auto loaded=[&] {
         return evaluate(web,L"location.pathname==='/index.html' && document.readyState==='complete' && !!window.__vrcPlayback")==L"true";
     };
-    if(!until(loaded) || !web.hidden || web.needsInteraction()) return 31;
+    if(!until([&]{return loaded() && web.beforeCapture(0)==PlaybackNotice::none;}) ||
+       !web.hidden || web.needsInteraction()) return 31;
     // The fixture is only a minute long. Its registered action must still
     // receive a far-away request without clipping to the local duration.
     if(evaluate(web,LR"JS((()=>{
@@ -423,11 +425,11 @@ int loginTrial(const fs::path& base,bool separateDocument) {
     evaluate(web,L"history.pushState({},'', '/login')");
     if(!until([&]{return web.needsInteraction() && !web.hidden;})) return 33;
     web.sync({100});
-    if(web.feedback) return 34;
+    if(web.feedback || web.beforeCapture(60000)!=PlaybackNotice::signIn) return 34;
     if(separateDocument) {
         // A second document simulates a challenge that later switches to
         // the player route without reloading. No observer runs on it.
-        check_hresult(web.view->Navigate(L"https://qr.vrcoverlay.test/showcase.html"));
+        check_hresult(web.view->Navigate(L"https://qr.overlaysync.test/showcase.html"));
         if(!until([&]{return evaluate(web,
            L"location.pathname==='/showcase.html' && document.readyState==='complete' && !window.__vrcPlayback")==L"true";}))
             return 38;
@@ -437,7 +439,8 @@ int loginTrial(const fs::path& base,bool separateDocument) {
         return 0;
     }
     evaluate(web,L"history.replaceState({},'', '/browse')");
-    if(!until([&]{return !web.needsInteraction() && web.hidden && loaded();})) return 35;
+    if(!until([&]{return !web.needsInteraction() && web.hidden && loaded() &&
+                         web.beforeCapture(0)==PlaybackNotice::none;})) return 35;
     web.toggle(nullptr);
     evaluate(web,L"history.pushState({},'', '/login')");
     if(!until([&]{return web.needsInteraction();})) return 36;
@@ -479,7 +482,7 @@ int surveyTrial(const fs::path& base) {
     for(int i=0;i<60 && web.hidden;++i) tick();
     if(!web.needsInteraction() || web.hidden) return 53;
     web.sync({100});
-    if(web.feedback) return 54;
+    if(web.feedback || web.beforeCapture(60000)!=PlaybackNotice::survey) return 54;
     for(int i=0;i<18;++i) tick();
     if(!web.needsInteraction() || web.hidden || evaluate(web,L"presses")!=L"1") return 55;
     evaluate(web,L"document.querySelector('.com-onboarding-OnboardingModalDemographicSurvey__body').remove()");
@@ -553,7 +556,7 @@ int abemaFullscreenTrial(const fs::path& base) {
     if(web.fitEpisode({0,0,.25,.25},revision) || web.fitEpisode({0,0,.8,.5},revision) ||
        !web.fitEpisode({.125,.375,.75,.75},revision) || restored() ||
        bounds.bottom!=initial.bottom || std::abs(bounds.top+initial.bottom*.5)>1) return 72;
-    web.navigation->changed(L"https://qr.vrcoverlay.test/showcase.html",GetTickCount64());
+    web.navigation->changed(L"https://qr.overlaysync.test/showcase.html",GetTickCount64());
     tick();
     if(!restored()) return 73;
     std::wcout<<L"Verified ABEMA fit, layout correction, F2 and navigation at high DPI"<<std::endl;
@@ -816,7 +819,7 @@ int wmain(int argc,wchar_t** argv) try {
     if(seekLength && (observeLength || show)) return 2;
     init_apartment(apartment_type::single_threaded);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const auto appId=L"VRCOverlay.MediaProbe.P"+std::to_wstring(GetCurrentProcessId());
+    const auto appId=L"OverlaySync.MediaProbe.P"+std::to_wstring(GetCurrentProcessId());
     check_hresult(SetCurrentProcessExplicitAppUserModelID(appId.c_str()));
     std::wcout<<std::fixed<<std::setprecision(3);
     wchar_t exe[32768]{};
@@ -858,7 +861,7 @@ int wmain(int argc,wchar_t** argv) try {
         // Only the explicitly requested probe UI should be discoverable on
         // the taskbar. The overlay's normal player remains a tool window.
         ShowWindow(web.window,SW_HIDE);
-        SetWindowTextW(web.window,L"VRCOverlay - playback observation");
+        SetWindowTextW(web.window,L"OverlaySync - playback observation");
         SetWindowLongW(web.window,GWL_STYLE,WS_CAPTION|WS_SYSMENU);
         SetWindowLongW(web.window,GWL_EXSTYLE,WS_EX_APPWINDOW);
         if(!SetWindowPos(web.window,nullptr,0,0,0,0,

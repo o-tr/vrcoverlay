@@ -18,7 +18,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   stroke-linecap: round; stroke-linejoin: round; flex: none }
 header { background: white; border-bottom: 1px solid #e1e8ea }
 .brand { display: flex; align-items: center; height: 80px; gap: 12px }
-.brand strong { font: 700 22px/1.2 "Segoe UI", sans-serif; letter-spacing: -0.8px }
+.brand img { display: block; width: 203px; height: auto }
 .product { line-height: 1.45; font-size: 14px; border-left: 1px solid #cdd9da;
   padding-left: 21px; margin-left: 9px; color: var(--note) }
 #local { margin-left: auto; color: #426064; font-size: 13px; font-weight: 600;
@@ -67,7 +67,7 @@ button:focus-visible { outline: 3px solid #4ddcb0; outline-offset: 3px }
 button:disabled { opacity: .65; cursor: wait }
 #create { width: 100%; margin-top: 32px; min-height: 53px }
 #error { margin-top: 12px; color: #aa2327; font-size: 14px }
-.display { aspect-ratio: 16/9; border-radius: 13px; background: white; overflow: hidden; box-shadow: 0 0 0 1px var(--edge) }
+.display { aspect-ratio: 16/9; border-radius: 13px; background: black; overflow: hidden; box-shadow: 0 0 0 1px var(--edge) }
 video, canvas { display: block; width: 100%; height: 100% }
 .caption { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 14px;
   font-size: 14px; font-weight: 600 }
@@ -94,8 +94,7 @@ footer svg { margin-top: 2px }
 }
 @media (max-width: 560px) {
   .brand { height: 66px; gap: 9px }
-  .brand img { width: 31px; height: 31px }
-  .brand strong { font-size: 20px }
+  .brand img { width: min(164px, 54vw) }
   .product { display: none }
   main { padding-top: 30px }
   .intro { font-size: 14px; margin: 10px 0 22px }

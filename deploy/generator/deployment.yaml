@@ -1,18 +1,18 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: vrcoverlay-generator
+  name: overlaysync-generator
 spec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app: vrcoverlay-generator
+      app: overlaysync-generator
   template:
     metadata:
       labels:
-        app: vrcoverlay-generator
+        app: overlaysync-generator
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -24,7 +24,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: web
-          image: ghcr.io/o-tr/vrcoverlay-generator-web
+          image: ghcr.io/o-tr/overlaysync-generator-web
           ports:
             - name: http
               containerPort: 8080
@@ -34,7 +34,7 @@ spec:
             - name: S3_NORMAL_PUBLIC_BASE_URL
               valueFrom:
                 configMapKeyRef:
-                  name: vrcoverlay-config
+                  name: overlaysync-config
                   key: S3_NORMAL_PUBLIC_BASE_URL
           securityContext:
             allowPrivilegeEscalation: false
@@ -60,15 +60,15 @@ spec:
             - name: nginx-tmp
               mountPath: /tmp
         - name: generator
-          image: ghcr.io/o-tr/vrcoverlay-generator
+          image: ghcr.io/o-tr/overlaysync-generator
           ports:
             - name: api
               containerPort: 3000
           envFrom:
             - configMapRef:
-                name: vrcoverlay-config
+                name: overlaysync-config
             - secretRef:
-                name: vrcoverlay-s3
+                name: overlaysync-s3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -111,11 +111,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: vrcoverlay-generator-svc
+  name: overlaysync-generator-svc
 spec:
   type: ClusterIP
   selector:
-    app: vrcoverlay-generator
+    app: overlaysync-generator
   ports:
     - name: http
       protocol: TCP

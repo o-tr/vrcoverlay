@@ -25,7 +25,7 @@ function config(t, origin = '') {
   return settings({ ANCHOR_BOARD: process.env.ANCHOR_BOARD, URL_PATTERNS: file, DATA_DIR: dir, PUBLIC_ORIGIN: origin });
 }
 
-test('v8 keeps the corners fixed, updates the center and leaves the bottom margin blank', t => {
+test('v9 uses a dark board with four fixed frames, a changing center and a static footer', t => {
   const { board, rules } = config(t);
   for (const value of [url, 'https://example.org/v?q=' + 'a'.repeat(80)]) {
     const pixels = execFileSync(board, ['--qr-patterns', rules, '--url', value, '--gray', '11'], options);
@@ -33,7 +33,19 @@ test('v8 keeps the corners fixed, updates the center and leaves the bottom margi
     assert.equal(pixels.length, size * 11);
     for (let second = 0; second < 11; ++second) {
       const frame = pixels.subarray(second * size, (second + 1) * size);
-      assert(frame.subarray(124 * 256).every(pixel => pixel === 255), 'Unexpected printed timestamp');
+      assert(frame.subarray(0, 8 * 256).every(pixel => pixel === 0));
+      assert(frame.subarray(134 * 256).every(pixel => pixel === 0));
+      const footer = frame.subarray(112 * 256);
+      assert(footer.includes(255) && footer.equals(pixels.subarray(112 * 256, size)));
+      for (let y = 122; y < 144; y++) {
+        const row = frame.subarray(y * 256, (y + 1) * 256);
+        assert(row.subarray(0, 66).every(pixel => !pixel) && row.subarray(190).every(pixel => !pixel));
+      }
+      for (const x of [8, 198]) for (const y of [14, 72]) {
+        const first = y * 256 + x;
+        assert(frame.subarray(first, first + 50).every(pixel => pixel === 255));
+        assert(frame.subarray(first + 4 * 256 + 4, first + 4 * 256 + 46).every(pixel => !pixel));
+      }
       if (!second) continue;
       assert(!frame.equals(pixels.subarray(0, size)), 'Frozen center clock');
       for (let row = 0; row < 144; ++row) {
@@ -133,7 +145,7 @@ test('bundled on-demand URLs agree across the client, native policy, and jobs AP
     origin: 'https://media.example.org',
     find(key) {
       lookedUp.push(key);
-      return { seconds: 10, bytes: 5, movieUrl: this.origin + '/v8/' + key + '.webm' };
+      return { seconds: 10, bytes: 5, movieUrl: this.origin + '/v9/' + key + '.webm' };
     },
     close() {},
   };
@@ -168,7 +180,7 @@ test('bundled on-demand URLs agree across the client, native policy, and jobs AP
       const job = await response.json();
       assert.equal(job.reused, true);
       assert.equal(job.key, createHash('sha256').update(url).digest('hex'));
-      assert.equal(job.movieUrl, 'https://media.example.org/v8/' + job.key + '.webm');
+      assert.equal(job.movieUrl, 'https://media.example.org/v9/' + job.key + '.webm');
     }
   }
 });
@@ -209,7 +221,7 @@ test('form and HTTP API remove known tracking, but the native playback policy st
     origin: 'https://media.example.org',
     find(key) {
       keys.push(key);
-      return { seconds: 10, bytes: 5, movieUrl: this.origin + '/v8/' + key + '.webm' };
+      return { seconds: 10, bytes: 5, movieUrl: this.origin + '/v9/' + key + '.webm' };
     },
     close() {},
   };
@@ -247,7 +259,7 @@ test('only permitted patterns and valid integer lengths start a job', async t =>
   assert.equal((await get('/api/jobs')).status, 405);
   assert.equal((await get('/')).status, 404);
   assert.deepEqual(await (await get('/api/config')).json(),
-    { patterns: cfg.patterns, maxSeconds: 14400, version: 'v8', contentType: 'video/webm', width: 256, height: 144 });
+    { patterns: cfg.patterns, maxSeconds: 14400, version: 'v9', contentType: 'video/webm', width: 256, height: 144 });
   for (const body of [null, { id: 73, seconds: 4 }, { ...input, id: 73 }, { url: 'other' }, {url: url+'?q', seconds:5},
       {url: 'https://example.org/title/123', seconds:5}, ...[0, -1, 0.5, '30', 14401].map(seconds => ({url, seconds}))]) {
     assert.equal((await post(body)).status, 400, JSON.stringify(body));
@@ -294,7 +306,7 @@ test('lookup prefers existing movies, suggests a duration on a miss and never ma
   const url = 'https://www.nicovideo.jp/watch/so23335421';
   const input = { url: url + '?start=94&ref=share' };
   const key = createHash('sha256').update(url).digest('hex');
-  const saved = { seconds: 61, bytes: 123, movieUrl: 'https://media.example.org/v8/' + key + '.webm' };
+  const saved = { seconds: 61, bytes: 123, movieUrl: 'https://media.example.org/v9/' + key + '.webm' };
   const store = { find: t.mock.fn(() => saved), close() {} };
   const render = t.mock.fn();
   const metadata = t.mock.fn(async () => new Response(
@@ -342,7 +354,7 @@ test('a proxy origin controls submissions but cannot change the S3 playback URL'
     S3_NORMAL_PUBLIC_BASE_URL: 'https://media.example.org/movies',
     S3_NORMAL_ACCESS_KEY: 'testing', S3_NORMAL_SECRET_KEY: 'testing',
   });
-  const expected = 'https://media.example.org/movies/v8/';
+  const expected = 'https://media.example.org/movies/v9/';
   s3.find = async key => ({ seconds: 123, bytes: 1234, movieUrl: expected + key + '.webm' });
   const { post } = await listen(t, cfg, s3);
   const first = await (await post({ url })).json();
@@ -368,20 +380,24 @@ test('native VP8 preserves every luma tile and enforces the output limit', async
     /WebM exceeds size limit/);
   const output = join(dataDir, 'exact.webm');
   await encode({ ...args, output, maxBytes: 1024 * 1024 });
+  const title = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format_tags=title',
+    '-of', 'default=nk=1:nw=1', output], options).toString().trim();
+  assert.equal(title, 'OverlaySync');
   const expected = execFileSync(board, ['--qr-patterns', rules, '--url', url, '--gray', String(seconds)], options);
   const actual = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', output,
     '-vf', 'extractplanes=y', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], options);
   assert(expected.equals(actual));
 });
 
-test('real encoder and AWS SDK store only v8 WebM and leave legacy movies untouched', { timeout: 60000 }, async t => {
+test('real encoder and AWS SDK store only v9 WebM and leave legacy movies untouched', { timeout: 60000 }, async t => {
   const { board, dataDir } = config(t);
   const cfg = settings({ ANCHOR_BOARD: board, DATA_DIR: dataDir });
   const url = 'https://abema.tv/video/episode/90-2062_s1_p730';
   const sharedUrl = url + '?t=94&extra=fixture&ref=share&fbclid=' + 'a'.repeat(128);
   const expectedKey = createHash('sha256').update(url).digest('hex');
-  const path = '/example-movies/v8/' + expectedKey + '.webm';
+  const path = '/example-movies/v9/' + expectedKey + '.webm';
   const legacy = new Map([
+    ['/example-movies/v8/' + expectedKey + '.webm', 'video/webm'],
     ['/example-movies/v6/' + expectedKey + '.mp4', 'video/mp4'],
     ['/example-movies/v7-webm-2px/' + expectedKey + '.webm', 'video/webm'],
   ]);
@@ -463,11 +479,11 @@ test('real encoder and AWS SDK store only v8 WebM and leave legacy movies untouc
     '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], { ...options, input: movie.bytes });
   const decoder = process.env.ANCHOR_TESTS || join(dirname(cfg.board), 'anchor-tests' + (process.platform === 'win32' ? '.exe' : ''));
   const result = execFileSync(decoder, ['--url-frames', url, '0', '1', String(seconds)], { ...options, input: raw });
-  assert.match(String(result), /165 QR verified, t=0\.\.32/);
+  assert.match(String(result), /33 QR clocks and 132 markers verified, t=0\.\.32/);
   for (const second of [0, 1, 15, 29, 30, 31, 32]) {
     const frame = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-ss', String(second), '-i', file, '-an',
       '-frames:v', '1', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], options);
     const found = execFileSync(decoder, ['--url-frames', url, String(second), '1', '1'], { ...options, input: frame });
-    assert.match(String(found), /5 QR verified/);
+    assert.match(String(found), /1 QR clocks and 4 markers verified/);
   }
 });

@@ -7,7 +7,8 @@ FROM debian:bookworm-slim AS native
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY CMakeLists.txt anchor.cpp anchor.h board.cpp board-main.cpp direct-frame.cpp qr-webm.cpp vp8-prob.inc url-policy.cpp url-policy.h url-patterns.txt ./
+COPY CMakeLists.txt anchor.cpp anchor.h fiducial.cpp fiducial.h board.cpp board-main.cpp direct-frame.cpp qr-webm.cpp vp8-prob.inc url-policy.cpp url-policy.h url-patterns.txt ./
+COPY generator/shared/movie-footer.inc generator/shared/
 COPY vendor/openvr.h vendor/zxing-cpp-2.3.0-core.tar.gz vendor/
 COPY tests/anchor-tests.cpp tests/url-policy-tests.cpp tests/
 COPY playback-clock.h scene-bounds.h scene-input.h ./

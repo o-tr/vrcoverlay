@@ -4,11 +4,11 @@ $ErrorActionPreference='Stop'
 $project=(Resolve-Path "$PSScriptRoot/..").Path
 $buildRoot=(Resolve-Path $Build).Path
 $bin=Join-Path $buildRoot 'Release'
-$target=Join-Path $buildRoot 'VRCOverlay'
-$archive=Join-Path $buildRoot 'VRCOverlay.zip'
+$target=Join-Path $buildRoot 'OverlaySync'
+$archive=Join-Path $buildRoot 'OverlaySync.zip'
 $files=[ordered]@{}
 $files['url-patterns.txt']=Join-Path $project 'url-patterns.txt'
-foreach($name in 'vrcoverlay.exe','openvr_api.dll'){
+foreach($name in 'overlaysync.exe','openvr_api.dll'){
     $files[$name]=Join-Path $bin $name
 }
 $files['MPL-2.0.txt']=Join-Path $project 'LICENSE'
@@ -23,7 +23,7 @@ foreach($name in $files.Keys) {
     if(!(Test-Path -LiteralPath $files[$name] -PathType Leaf)){throw "Missing $name"}
 }
 # Source locations can survive optimization, even without a PDB.
-$bytes=[IO.File]::ReadAllBytes($files['vrcoverlay.exe'])
+$bytes=[IO.File]::ReadAllBytes($files['overlaysync.exe'])
 foreach($text in @([Text.Encoding]::UTF8.GetString($bytes),
                    [Text.Encoding]::Unicode.GetString($bytes),
                    [Text.Encoding]::Unicode.GetString($bytes,1,$bytes.Length-1))) {
@@ -32,7 +32,7 @@ foreach($text in @([Text.Encoding]::UTF8.GetString($bytes),
        $paths -match '[A-Za-z]:\\[^\x00\r\n]{0,200}\\cppwinrt\\winrt\\' -or
        $paths.Contains("$project\",[StringComparison]::OrdinalIgnoreCase) -or
        $paths.Contains("$buildRoot\",[StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Local path in vrcoverlay.exe. Rebuild Release with source path mapping before packaging.'
+        throw 'Local path in overlaysync.exe. Rebuild Release with source path mapping before packaging.'
     }
 }
 $null=New-Item -ItemType Directory -Force $target
@@ -42,14 +42,14 @@ try {
     foreach($name in $files.Keys) {
         $to=Join-Path $target $name
         Copy-Item -LiteralPath $files[$name] -Destination $to
-        $null=[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$to,"VRCOverlay/$name")
+        $null=[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$to,"OverlaySync/$name")
     }
 } finally {$zip.Dispose()}
 $zip=[IO.Compression.ZipFile]::OpenRead($temp)
 try {
     if($zip.Entries.Count -ne $files.Count){throw 'Incomplete archive'}
     foreach($name in $files.Keys) {
-        $entry=$zip.GetEntry("VRCOverlay/$name")
+        $entry=$zip.GetEntry("OverlaySync/$name")
         $stream=$entry.Open()
         try {
             $stored=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash

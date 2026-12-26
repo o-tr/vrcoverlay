@@ -3,6 +3,8 @@
 !LICENSE
 !anchor.cpp
 !anchor.h
+!fiducial.cpp
+!fiducial.h
 !board.cpp
 !board-main.cpp
 !qr-webm.cpp

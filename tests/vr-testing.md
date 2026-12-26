@@ -32,7 +32,7 @@ Windows x64 の開発環境専用です。視聴アプリと SteamVR 入力は�
 ~~~powershell
 pwsh -NoProfile -File installer/build.ps1 -Build build/ci
 $work = (Resolve-Path -LiteralPath build/motion-test).Path
-cmake -S . -B "$work/fixtures" -A x64 "-DVRCOVERLAY_TEST_SDK:PATH=$work/sdk"
+cmake -S . -B "$work/fixtures" -A x64 "-DOVERLAYSYNC_TEST_SDK:PATH=$work/sdk"
 cmake --build "$work/fixtures" --config Release --target driver_sweep
 ~~~
 
@@ -42,13 +42,13 @@ cmake --build "$work/fixtures" --config Release --target driver_sweep
 {"name":"sweep","directory":"","alwaysActivate":false,"resourceOnly":false,"hmd_presence":["*.*"]}
 ~~~
 
-インストーラーの試験は、隔離済みの `runtime/bin/win64/` から SteamVR の配置確認用の実行ファイル 3 個だけを専用の空フォルダーにコピーします。テスト用セットアップはその一時配置にのみ書き込み、スタートメニュー、レジストリ、WebView2 を変更しません。VRCOverlay と ReShade の両方の利用規約に同意したときだけ導入・更新できること、規約の原文と配布ファイルが一致すること、競合時の中止、削除、変更済みファイルの保存を検査します。配布版のサイレント実行では同意を代行できません。
+インストーラーの試験は、隔離済みの `runtime/bin/win64/` から SteamVR の配置確認用の実行ファイル 3 個だけを専用の空フォルダーにコピーします。テスト用セットアップはその一時配置にのみ書き込み、スタートメニュー、レジストリ、WebView2 を変更しません。OverlaySync と ReShade の両方の利用規約に同意したときだけ導入・更新できること、規約の原文と配布ファイルが一致すること、競合時の中止、削除、変更済みファイルの保存を検査します。配布版のサイレント実行では同意を代行できません。
 
 ~~~powershell
 pwsh -NoProfile -File installer/smoke.ps1 -Build build/ci
 ~~~
 
-追跡試験には、隔離コピーの `runtime/bin/win64/` に `build/ci/Release/VRCOverlay.addon64`、`build/installer-tools/ReShade64.dll`（ファイル名を `dxgi.dll` に変更）、`installer/ReShade.ini`（読み取り専用）を置きます。アドオンは ReShade 6.9.1 の API 21 を使います。通常の SteamVR への手動コピーは行いません。
+追跡試験には、隔離コピーの `runtime/bin/win64/` に `build/ci/Release/OverlaySync.addon64`、`build/installer-tools/ReShade64.dll`（ファイル名を `dxgi.dll` に変更）、`installer/ReShade.ini`（読み取り専用）を置きます。アドオンは ReShade 6.9.1 の API 21 を使います。通常の SteamVR への手動コピーは行いません。
 
 ~~~powershell
 pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Walk -FullSize -EyeWidth 2116 -EyeHeight 2116
@@ -64,7 +64,7 @@ pwsh -NoProfile -File tests/nullvr.ps1 -Build build/ci -Isolated -Direct -SeekOn
 
 ## 2×2 WebM の距離と角度を変える試験
 
-`projection-replay` は左右で非対称の視野を使い、幅 8.45 m のスクリーンを距離 7.5〜30 m に置いたときの検出数、推定した幅と四隅の誤差を出力します。v8 の 256×144 の画像をそのまま投影します。最後の列は視点を右に 25 cm、上に 5 cm、手前に 10 cm ずらしたあとの四隅の最大誤差です。
+`projection-replay` は左右で非対称の視野を使い、幅 8.45 m のスクリーンを距離 7.5〜30 m に置いたときの検出数、推定した幅と四隅の誤差を出力します。v9 の 256×144 の画像をそのまま投影します。最後の列は視点を右に 25 cm、上に 5 cm、手前に 10 cm ずらしたあとの四隅の最大誤差です。
 
 PowerShell 7.4 以降と FFmpeg を使って、先頭の 32 秒間を 1 秒につき 1 枚ずつ照合する例です。`$url` は動画に記録した作品 URL、`$file` はローカルの QR 動画です。
 

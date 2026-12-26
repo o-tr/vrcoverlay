@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>VRCOverlay transport test</title>
+<title>OverlaySync transport test</title>
 <style>body{margin:0;background:#111;color:white}video{display:block;width:100vw;height:100vh}</style>
 <video autoplay controls playsinline src="media-controls.mp4"></video>
 <span id="ad" style="position:fixed;top:4px;right:4px" hidden>広告1/3● 1:13</span>
@@ -9,7 +9,7 @@ const v=document.querySelector("video");
 window.rateEvents=0;
 v.addEventListener("ratechange",()=>++window.rateEvents);
 window.showTestAd=visible=>document.getElementById("ad").hidden=!visible;
-navigator.mediaSession.metadata = new MediaMetadata({title:"VRCOverlay transport sample"});
+navigator.mediaSession.metadata = new MediaMetadata({title:"OverlaySync transport sample"});
 for(const [name,fn] of Object.entries({
   play:()=>v.play(),pause:()=>v.pause(),seekto:e=>v.currentTime=e.seekTime,
   seekbackward:e=>v.currentTime=Math.max(0,v.currentTime-(e.seekOffset || 10)),

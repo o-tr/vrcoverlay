@@ -292,7 +292,8 @@ void writeWebM(const std::string& url,int seconds) {
     element(header,0x1a45dfa3,ebml);
     field(info,0x2ad7b1,1000000,3); // one millisecond time base
     field(info,0x4489,std::bit_cast<uint64_t>(seconds*1000.0),8);
-    text(info,0x4d80,"VRCOverlay");text(info,0x5741,"VRCOverlay");
+    text(info,0x4d80,"OverlaySync");text(info,0x5741,"OverlaySync");
+    text(info,0x7ba9,"OverlaySync");
     element(segment,0x1549a966,info);
     field(track,0xd7,1);field(track,0x73c5,1);field(track,0x83,1);
     field(track,0x9c,0);text(track,0x86,"V_VP8");

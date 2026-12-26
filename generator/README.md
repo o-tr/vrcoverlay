@@ -50,7 +50,9 @@ npm run dev
 
 ## v9 動画と移行方法
 
-作成サーバーの API・Web と視聴アプリを一緒に v0.9.0 に更新してください。出力は `v9/<SHA-256>.webm` です。v8 以前の動画は参照も上書きもしません。作品ごとに新しい動画を作成し、VRChat に登録した URL を変更してください。
+作成サーバーの API・Web と視聴アプリのバージョンは v0.10.0 です。動画の形式と保存先は `v9/<SHA-256>.webm` のままです。v0.9.0 で作成した動画と URL は引き続き使えます。
+
+v8 以前の動画は参照も上書きもしません。v8 以前から移行する場合は、作成サーバーと視聴アプリの両方を更新し、作品ごとに v9 動画を作成して VRChat に登録した URL を変更してください。
 
 旧構成から移行するときは、非公開の設定で ConfigMap の参照を `overlaysync-config` に、Secret の参照を `overlaysync-s3` に合わせ、ストレージのアクセス権と公開パスに `v9/` を追加します。新しい Deployment `overlaysync-generator` の起動を確認し、Ingress などの転送先を Service `overlaysync-generator-svc` のポート 3000 に切り替えてください。
 
